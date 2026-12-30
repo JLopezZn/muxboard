@@ -102,7 +102,7 @@ class ProjectDragView: NSView, NSDraggingSource {
 
     override func isAccessibilityElement() -> Bool { true }
     override func accessibilityRole() -> NSAccessibility.Role? { .button }
-    override func accessibilityHelp() -> String? { "Selecciona o arrastra el proyecto al grid." }
+    override func accessibilityHelp() -> String? { "Haz clic para abrir o arrástralo al grid o a la terminal." }
     override func accessibilityPerformPress() -> Bool {
         selectProject()
         return true

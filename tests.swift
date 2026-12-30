@@ -872,6 +872,19 @@ struct Tests {
               "no pega en otro agente")
         check(shell(tmux + ["display-message", "-p", "-t", "=mi-sesion-v1:", "#{pane_id}"]).1.trimmingCharacters(in: .newlines) == target[0],
               "enfoca el agente que recibió la ruta")
+        // Un archivo (no carpeta) se pega igual: su ruta, sin Enter.
+        _ = shell(tmux + ["send-keys", "-t", target[0], "C-u"])
+        let file = odd.appendingPathComponent("notas del día.md")
+        try "x\n".write(to: file, atomically: true, encoding: .utf8)
+        try TmuxDropRouter(tmux: tmux).paste([file], clientPID: clientPID, session: session.tmuxName,
+                                             column: Int(target[2])! + 1, row: Int(target[3])! + 1, cols: 180, rows: 48)
+        Thread.sleep(forTimeInterval: 0.3)
+        let filePasted = shell(tmux + ["capture-pane", "-p", "-J", "-t", target[0]]).1
+        // Sin Enter: la ruta queda al final de la última línea, sin un prompt nuevo debajo.
+        let lastLine = filePasted.split(separator: "\n").last { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+            .map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
+        check(lastLine.hasSuffix(file.path), "pega la ruta de un archivo sin Enter: \(filePasted)")
+        _ = shell(tmux + ["send-keys", "-t", target[0], "C-u"])
         _ = shell(tmux + ["send-keys", "-t", target[0], "C-u"])
         _ = shell(tmux + ["resize-pane", "-Z", "-t", target[0]])
         try TmuxDropRouter(tmux: tmux).paste([odd], clientPID: clientPID, session: session.tmuxName,

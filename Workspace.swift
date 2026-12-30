@@ -353,15 +353,12 @@ struct WorkspaceView: View {
                 } else {
                     List {
                         ForEach(model.searchResults, id: \.self) { url in
-                            Button { model.browseChanges = false; model.openFile(url) } label: {
-                                VStack(alignment: .leading) {
-                                    Text(url.lastPathComponent).lineLimit(1)
-                                    Text(url.deletingLastPathComponent().path).font(.caption)
-                                        .foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
-                                }
+                            VStack(alignment: .leading) {
+                                Text(url.lastPathComponent).lineLimit(1)
+                                Text(url.deletingLastPathComponent().path).font(.caption)
+                                    .foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                             }
-                            .buttonStyle(.plain)
-                            .onDrag { NSItemProvider(object: url as NSURL) }
+                            .fileDrag(url) { model.browseChanges = false; model.openFile(url) }
                         }
                         if model.searchResults.count == 100 {
                             Text("Primeros 100 resultados; precisa la búsqueda.")
@@ -392,14 +389,15 @@ struct WorkspaceView: View {
                 Text("Sin cambios pendientes.").foregroundStyle(.secondary).padding(10)
             } else {
                 List(model.changes) { change in
-                    Button { model.openChange(change) } label: {
-                        HStack {
-                            Text(change.path).lineLimit(1).truncationMode(.middle)
-                            Spacer()
-                            Text(change.status.trimmingCharacters(in: .whitespaces))
-                                .font(.caption.monospaced()).foregroundStyle(.orange)
-                        }
-                    }.buttonStyle(.plain).help(change.path)
+                    HStack {
+                        Text(change.path).lineLimit(1).truncationMode(.middle)
+                        Spacer()
+                        Text(change.status.trimmingCharacters(in: .whitespaces))
+                            .font(.caption.monospaced()).foregroundStyle(.orange)
+                    }
+                    .fileDrag(URL(fileURLWithPath: model.gitRoot ?? "/").appendingPathComponent(change.path)) {
+                        model.openChange(change)
+                    }
                 }
             }
         } else if let folder = model.selectedFolder {
@@ -969,12 +967,8 @@ struct FileRow: View {
                     .onDrag { NSItemProvider(object: url as NSURL) }
             }
         } else {
-            Button { open(url) } label: {
-                Label(url.lastPathComponent, systemImage: "doc")
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .buttonStyle(.plain)
-            .onDrag { NSItemProvider(object: url as NSURL) }
+            Label(url.lastPathComponent, systemImage: "doc")
+                .fileDrag(url) { open(url) }
         }
     }
 }
@@ -1155,5 +1149,24 @@ final class GridTerminal: TerminalView, TerminalViewDelegate, LocalProcessDelega
         guard let text = String(data: content, encoding: .utf8) else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
+    }
+}
+
+extension View {
+    /// Fila de archivo: un clic la abre y se puede arrastrar a la terminal (pega la ruta sin Enter)
+    /// o a otra app. Usa una vista AppKit porque un botón de SwiftUI se traga el arrastre.
+    func fileDrag(_ url: URL, open: @escaping () -> Void) -> some View {
+        frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+            .overlay {
+                ProjectDragSource(url: url, select: open, remove: {}, menu: [
+                    ("Abrir", open),
+                    ("Mostrar en Finder", { NSWorkspace.shared.activateFileViewerSelecting([url]) }),
+                    ("Copiar ruta", {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(url.path, forType: .string)
+                    }),
+                ])
+            }
     }
 }
