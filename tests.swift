@@ -901,6 +901,25 @@ struct Tests {
               "no pega cuando el panel está en modo copia")
         _ = shell(tmux + ["send-keys", "-t", target[0], "-X", "cancel"])
 
+        // Rueda del mouse: la terminal integrada la manda a tmux como evento de mouse (SGR, botón 64)
+        // en la celda bajo el cursor; tmux entra en modo scroll solo en ese panel.
+        let outerPane = shell(outer + ["list-panes", "-a", "-F", "#{pane_id}"]).1.trimmingCharacters(in: .whitespacesAndNewlines)
+        let wheelUp = "\u{1b}[<64;\(Int(target[2])! + 3);\(Int(target[3])! + 3)M"
+        _ = shell(outer + ["send-keys", "-t", outerPane, "-l", wheelUp])
+        Thread.sleep(forTimeInterval: 0.4)
+        let inMode = { (pane: String) in
+            shell(tmux + ["display-message", "-p", "-t", pane, "#{pane_in_mode}"]).1.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        check(inMode(target[0]) == "1" && inMode(untouched[0]) == "0",
+              "la rueda hace scroll en el panel bajo el cursor y no en otro")
+        _ = shell(tmux + ["send-keys", "-t", target[0], "-X", "cancel"])
+        var accumulator = WheelAccumulator()
+        check(accumulator.steps(deltaY: 1, precise: false) == (4, 1) && accumulator.steps(deltaY: -3, precise: false) == (5, 3),
+              "cada clic de la rueda es un paso hacia arriba o abajo")
+        check(accumulator.steps(deltaY: 5, precise: true).count == 0 && accumulator.steps(deltaY: 8, precise: true) == (4, 1) &&
+              accumulator.steps(deltaY: -30, precise: true) == (5, 2),
+              "el trackpad acumula hasta completar un paso y cambia de sentido sin arrastrar lo anterior")
+
         // En un Terminal.app sin color de 24 bits, tmux debe convertir a 256.
         _ = shell(outer + ["kill-server"])
         _ = shell(outer + ["new-session", "-d", "-x", "180", "-y", "48",

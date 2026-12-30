@@ -1008,6 +1008,7 @@ final class GridTerminal: TerminalView, TerminalViewDelegate, LocalProcessDelega
     private var onSelection: ((LivePaneSelection?) -> Void)?
     private var selectionRevision = 0
     private var mouseMonitor: Any?
+    private var wheelMonitor: Any?
     private var lightAppearance: Bool?
 
     func setLightAppearance(_ light: Bool) {
@@ -1029,6 +1030,10 @@ final class GridTerminal: TerminalView, TerminalViewDelegate, LocalProcessDelega
             self.selectAgent(at: event.locationInWindow)
             return event
         }
+        wheelMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
+            guard let self, GridClickRouting.targetsTerminal(event, terminal: self) else { return event }
+            return self.sendWheelToTmux(event) ? nil : event
+        }
         registerForDraggedTypes([.fileURL])
         TerminalTheme.apply(to: self)
         terminalDelegate = self
@@ -1048,6 +1053,8 @@ final class GridTerminal: TerminalView, TerminalViewDelegate, LocalProcessDelega
         selectionRevision += 1
         if let mouseMonitor { NSEvent.removeMonitor(mouseMonitor) }
         mouseMonitor = nil
+        if let wheelMonitor { NSEvent.removeMonitor(wheelMonitor) }
+        wheelMonitor = nil
         onSelectionStarted = nil
         onSelection = nil
         if let client, client.running { client.terminate() }
@@ -1089,6 +1096,27 @@ final class GridTerminal: TerminalView, TerminalViewDelegate, LocalProcessDelega
         } else {
             onSelection?(nil)
         }
+    }
+
+    private var wheel = WheelAccumulator()
+
+    /// SwiftTerm usaría la rueda para su historial local, que está vacío porque tmux dibuja todo.
+    /// Si tmux pide eventos de mouse, se los mandamos en la celda bajo el cursor para que haga scroll
+    /// en ese panel; si no, se queda el comportamiento normal.
+    /// Devuelve true si la rueda se mandó a tmux (y el evento ya no debe seguir).
+    private func sendWheelToTmux(_ event: NSEvent) -> Bool {
+        guard client?.running == true, allowMouseReporting, terminal.mouseMode != .off,
+              !canScroll || scrollPosition >= 1,
+              let (column, row) = cell(at: convert(event.locationInWindow, from: nil)) else { return false }
+        if event.phase == .began { wheel.reset() }
+        let steps = wheel.steps(deltaY: event.scrollingDeltaY, precise: event.hasPreciseScrollingDeltas)
+        guard steps.count > 0 else { return true }
+        let flags = terminal.encodeButton(button: steps.button, release: false,
+                                          shift: event.modifierFlags.contains(.shift),
+                                          meta: event.modifierFlags.contains(.option),
+                                          control: event.modifierFlags.contains(.control))
+        for _ in 0..<steps.count { terminal.sendEvent(buttonFlags: flags, x: column, y: row) }
+        return true
     }
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {

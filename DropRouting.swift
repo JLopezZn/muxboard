@@ -276,3 +276,29 @@ struct TmuxDropRouter {
         _ = try run(["paste-buffer", "-p", "-d", "-b", buffer, "-t", current.1.id])
     }
 }
+
+/// Convierte la rueda o el trackpad en clics de rueda para tmux (botones 4 y 5),
+/// que entra en modo scroll en el panel bajo el cursor, como en Terminal.app.
+struct WheelAccumulator {
+    /// Puntos de trackpad que equivalen a un clic de rueda.
+    static let pointsPerStep: CGFloat = 12
+    private var pending: CGFloat = 0
+
+    /// Devuelve el botón (4 = arriba, 5 = abajo) y cuántas veces enviarlo; 0 si aún no llega a un paso.
+    mutating func steps(deltaY: CGFloat, precise: Bool) -> (button: Int, count: Int) {
+        guard deltaY != 0 else { return (4, 0) }
+        if !precise {
+            pending = 0
+            return (deltaY > 0 ? 4 : 5, max(1, min(Int(abs(deltaY).rounded()), 10)))
+        }
+        if (pending > 0) != (deltaY > 0) { pending = 0 }
+        pending += deltaY
+        let count = Int(abs(pending) / Self.pointsPerStep)
+        guard count > 0 else { return (pending > 0 ? 4 : 5, 0) }
+        let button = pending > 0 ? 4 : 5
+        pending -= CGFloat(count) * Self.pointsPerStep * (pending > 0 ? 1 : -1)
+        return (button, min(count, 10))
+    }
+
+    mutating func reset() { pending = 0 }
+}
