@@ -658,8 +658,8 @@ struct ContentView: View {
             .padding(14)
 
             HSplitView {
-                GridView(node: s.layout, session: session, store: store, selected: paneID)
-                    .padding(10)
+                GridEditor(session: session, store: store, selected: paneID)
+                    .padding(4)
                     .frame(minWidth: 460, maxWidth: .infinity, maxHeight: .infinity)
                 PaneEditor(session: session, paneID: paneID)
                     .frame(minWidth: 260, idealWidth: 290, maxWidth: 380, maxHeight: .infinity)
@@ -700,6 +700,130 @@ struct ContentView: View {
     private func preset(_ session: Binding<Session>, _ title: String, _ counts: [Int], columns: Bool = true) -> some View {
         Button(title) {
             session.wrappedValue.layout = Node.grid(counts, columns: columns, reusing: session.wrappedValue.layout.panes)
+        }
+    }
+}
+
+/// Lo que se está arrastrando dentro del editor del grid.
+final class PaneDragModel: ObservableObject {
+    struct Drop: Equatable {
+        let source: UUID
+        let location: CGPoint
+        let id = UUID()
+    }
+    @Published var source: UUID?
+    @Published var location = CGPoint.zero
+    @Published var dropped: Drop?
+
+    func update(_ source: UUID, _ location: CGPoint) {
+        if self.source != source { self.source = source }
+        self.location = location
+    }
+
+    func finish(_ source: UUID, _ location: CGPoint) {
+        self.source = nil
+        dropped = Drop(source: source, location: location)
+    }
+
+    func cancel(_ source: UUID) {
+        if self.source == source { self.source = nil }
+    }
+}
+
+struct PaneFramesKey: PreferenceKey {
+    static let defaultValue: [UUID: CGRect] = [:]
+    static func reduce(value: inout [UUID: CGRect], nextValue: () -> [UUID: CGRect]) {
+        value.merge(nextValue()) { $1 }
+    }
+}
+
+/// El grid editable. Arrastra un cuadro sobre otro para moverlo, o a una orilla del grid para que ocupe todo ese lado.
+struct GridEditor: View {
+    @Binding var session: Session
+    let store: Store
+    let selected: UUID
+    @StateObject private var drag = PaneDragModel()
+    @State private var frames: [UUID: CGRect] = [:]
+    @State private var size = CGSize.zero
+    static let margin: CGFloat = 18
+    static let space = "muxboard-grid-editor"
+
+    private var grid: CGRect {
+        CGRect(x: Self.margin, y: Self.margin, width: max(0, size.width - 2 * Self.margin),
+               height: max(0, size.height - 2 * Self.margin))
+    }
+
+    var body: some View {
+        GridView(node: session.layout, session: $session, store: store, selected: selected)
+            .padding(Self.margin)
+            .environmentObject(drag)
+            .background(GeometryReader { geo in
+                Color.clear
+                    .onAppear { size = geo.size }
+                    .onChange(of: geo.size) { size = geo.size }
+            })
+            .overlay(alignment: .topLeading) { preview.allowsHitTesting(false) }
+            .coordinateSpace(name: Self.space)
+            .onPreferenceChange(PaneFramesKey.self) { frames = $0 }
+            .onChange(of: drag.dropped) {
+                guard let drop = drag.dropped,
+                      let target = PaneDropTarget.resolve(drop.location, frames: frames, grid: grid, dragging: drop.source)
+                else { return }
+                let layout = target.applied(to: session.layout, moving: drop.source)
+                guard layout != session.layout else { return }
+                session.layout = layout
+                store.paneSelection = drop.source
+                if store.isRunning(session.tmuxName) {
+                    store.notice = "Pulsa «Aplicar cambios en vivo» para mover también el grid abierto."
+                }
+            }
+    }
+
+    @ViewBuilder private var preview: some View {
+        if let source = drag.source {
+            ZStack(alignment: .topLeading) {
+                if let target = PaneDropTarget.resolve(drag.location, frames: frames, grid: grid, dragging: source) {
+                    let (rect, title) = area(target)
+                    RoundedRectangle(cornerRadius: 8)
+                        .fill(Color.accentColor.opacity(0.35))
+                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.accentColor, lineWidth: 2))
+                        .overlay(Text(title).font(.caption.bold()))
+                        .frame(width: max(0, rect.width), height: max(0, rect.height))
+                        .offset(x: rect.minX, y: rect.minY)
+                }
+                if let pane = session.layout.panes.first(where: { $0.id == source }) {
+                    Label(pane.name, systemImage: "rectangle.on.rectangle")
+                        .font(.caption.bold())
+                        .padding(.horizontal, 8).padding(.vertical, 4)
+                        .background(Capsule().fill(Color.accentColor))
+                        .foregroundStyle(.white)
+                        .fixedSize()
+                        .offset(x: drag.location.x + 10, y: drag.location.y + 10)
+                }
+            }
+            .frame(width: size.width, height: size.height, alignment: .topLeading)
+        }
+    }
+
+    private func area(_ target: PaneDropTarget) -> (CGRect, String) {
+        switch target {
+        case .pane(let id, let edge):
+            let r = frames[id] ?? .zero
+            switch edge {
+            case .center: return (r, "Intercambiar")
+            case .left: return (CGRect(x: r.minX, y: r.minY, width: r.width / 2, height: r.height), "Mover aquí")
+            case .right: return (CGRect(x: r.midX, y: r.minY, width: r.width / 2, height: r.height), "Mover aquí")
+            case .top: return (CGRect(x: r.minX, y: r.minY, width: r.width, height: r.height / 2), "Mover aquí")
+            case .bottom: return (CGRect(x: r.minX, y: r.midY, width: r.width, height: r.height / 2), "Mover aquí")
+            }
+        case .grid(let edge):
+            let g = grid
+            switch edge {
+            case .top: return (CGRect(x: g.minX, y: g.minY, width: g.width, height: g.height * 0.3), "Toda la fila de arriba")
+            case .bottom: return (CGRect(x: g.minX, y: g.maxY - g.height * 0.3, width: g.width, height: g.height * 0.3), "Toda la fila de abajo")
+            case .left: return (CGRect(x: g.minX, y: g.minY, width: g.width * 0.3, height: g.height), "Toda la columna izquierda")
+            case .right, .center: return (CGRect(x: g.maxX - g.width * 0.3, y: g.minY, width: g.width * 0.3, height: g.height), "Toda la columna derecha")
+            }
         }
     }
 }
@@ -755,12 +879,18 @@ struct GridCell: View {
     @State private var editing = false
     @State private var targeted = false
     @State private var dropError: String?
+    @EnvironmentObject private var drag: PaneDragModel
+    @GestureState private var dragging = false
 
     var body: some View {
         let isSelected = pane.id == selected
         return tile
         .background(RoundedRectangle(cornerRadius: 8).fill(isSelected ? Color.accentColor.opacity(0.14) : Color(nsColor: .controlBackgroundColor)))
         .overlay(RoundedRectangle(cornerRadius: 8).stroke(targeted || isSelected ? Color.accentColor : Color.secondary.opacity(0.3), lineWidth: targeted || isSelected ? 2 : 1))
+        .opacity(drag.source == pane.id ? 0.45 : 1)
+        .background(GeometryReader { geo in
+            Color.clear.preference(key: PaneFramesKey.self, value: [pane.id: geo.frame(in: .named(GridEditor.space))])
+        })
         .contentShape(Rectangle())
         .accessibilityElement(children: .contain)
         .accessibilityLabel("\(pane.name), \(pane.command.isEmpty ? "terminal libre" : pane.command)")
@@ -769,6 +899,12 @@ struct GridCell: View {
         .popover(isPresented: $editing) {
             QuickPaneEditor(session: $session, paneID: pane.id, store: store)
         }
+        .gesture(DragGesture(minimumDistance: 6, coordinateSpace: .named(GridEditor.space))
+            .updating($dragging) { _, state, _ in state = true }
+            .onChanged { drag.update(pane.id, $0.location) }
+            .onEnded { drag.finish(pane.id, $0.location) })
+        // Si el arrastre se cancela (sin soltar), la vista previa desaparece igual.
+        .onChange(of: dragging) { if !dragging { drag.cancel(pane.id) } }
         .onDrop(of: [UTType.fileURL], isTargeted: $targeted, perform: acceptDrop)
         .alert("No se pudo asignar el proyecto", isPresented: Binding(get: { dropError != nil }, set: { if !$0 { dropError = nil } })) {
             Button("OK") { dropError = nil }

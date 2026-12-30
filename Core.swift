@@ -94,6 +94,51 @@ indirect enum Node: Codable, Equatable {
         return mapPanes { $0.id == a ? second : $0.id == b ? first : $0 }
     }
 
+    /// Mueve un panel junto a otro (o lo intercambia si se suelta al centro).
+    func moving(_ source: UUID, onto target: UUID, at edge: PaneDropEdge) -> Node {
+        guard source != target, let moved = panes.first(where: { $0.id == source }),
+              panes.contains(where: { $0.id == target }) else { return self }
+        if edge == .center { return swapping(source, target) }
+        guard let rest = removing(source) else { return self }
+        return rest.placing(moved, beside: target, at: edge)
+    }
+
+    /// Lleva un panel a una orilla del grid completo: ocupa toda la fila o columna de ese lado.
+    func movingToEdge(_ source: UUID, _ edge: PaneDropEdge) -> Node {
+        guard edge != .center, let moved = panes.first(where: { $0.id == source }),
+              let rest = removing(source) else { return self }
+        let sideBySide = edge == .left || edge == .right
+        let before = edge == .left || edge == .top
+        // El panel nuevo ocupa lo que le tocaría a una fila (o columna) más.
+        let groups = Double(max(1, rest.groups(sideBySide: sideBySide)))
+        let share = 1 / (groups + 1)
+        return .split(Split(sideBySide: sideBySide, ratio: before ? share : 1 - share,
+                            first: before ? .pane(moved) : rest,
+                            second: before ? rest : .pane(moved)))
+    }
+
+    /// Cuántas filas (o columnas) seguidas tiene el nivel de arriba del diseño.
+    private func groups(sideBySide: Bool) -> Int {
+        guard case .split(let s) = self, s.sideBySide == sideBySide else { return 1 }
+        return s.first.groups(sideBySide: sideBySide) + s.second.groups(sideBySide: sideBySide)
+    }
+
+    private func placing(_ moved: Pane, beside target: UUID, at edge: PaneDropEdge) -> Node {
+        switch self {
+        case .pane(let p):
+            guard p.id == target else { return self }
+            let sideBySide = edge == .left || edge == .right
+            let before = edge == .left || edge == .top
+            return .split(Split(sideBySide: sideBySide,
+                                first: before ? .pane(moved) : self,
+                                second: before ? self : .pane(moved)))
+        case .split(var s):
+            s.first = s.first.placing(moved, beside: target, at: edge)
+            s.second = s.second.placing(moved, beside: target, at: edge)
+            return .split(s)
+        }
+    }
+
     /// `counts` = paneles por columna (o por fila). Reutiliza los paneles existentes en orden.
     static func grid(_ counts: [Int], columns: Bool = true, reusing old: [Pane]) -> Node {
         var queue = old
@@ -118,6 +163,46 @@ indirect enum Node: Codable, Equatable {
             chain((0..<count).map { _ in nextPane() }, sideBySide: !columns)
         }
         return chain(groups, sideBySide: columns)
+    }
+}
+
+/// Dónde se suelta un panel arrastrado sobre otro.
+enum PaneDropEdge: Equatable {
+    case center, left, right, top, bottom
+
+    /// `x`, `y` van de 0 a 1 dentro del panel destino (y = 0 arriba).
+    static func at(x: Double, y: Double) -> PaneDropEdge {
+        if (0.3...0.7).contains(x) && (0.3...0.7).contains(y) { return .center }
+        let distances: [(PaneDropEdge, Double)] = [(.left, x), (.right, 1 - x), (.top, y), (.bottom, 1 - y)]
+        return distances.min { $0.1 < $1.1 }!.0
+    }
+}
+
+/// Adónde va un panel que se arrastra en el editor del grid.
+enum PaneDropTarget: Equatable {
+    /// Junto a otro panel (o intercambiado si es el centro).
+    case pane(UUID, PaneDropEdge)
+    /// A lo largo de toda una orilla del grid.
+    case grid(PaneDropEdge)
+
+    /// `frames` y `grid` en el mismo sistema de coordenadas que `point`.
+    static func resolve(_ point: CGPoint, frames: [UUID: CGRect], grid: CGRect, dragging: UUID) -> PaneDropTarget? {
+        guard grid.width > 0, grid.height > 0 else { return nil }
+        if !grid.contains(point) {
+            let outside: [(PaneDropEdge, CGFloat)] = [(.left, grid.minX - point.x), (.right, point.x - grid.maxX),
+                                                      (.top, grid.minY - point.y), (.bottom, point.y - grid.maxY)]
+            return .grid(outside.max { $0.1 < $1.1 }!.0)
+        }
+        guard let (id, rect) = frames.first(where: { $0.value.contains(point) }), id != dragging,
+              rect.width > 0, rect.height > 0 else { return nil }
+        return .pane(id, PaneDropEdge.at(x: (point.x - rect.minX) / rect.width, y: (point.y - rect.minY) / rect.height))
+    }
+
+    func applied(to layout: Node, moving source: UUID) -> Node {
+        switch self {
+        case .pane(let target, let edge): return layout.moving(source, onto: target, at: edge)
+        case .grid(let edge): return layout.movingToEdge(source, edge)
+        }
     }
 }
 

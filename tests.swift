@@ -1195,6 +1195,53 @@ struct Tests {
         let swapped = GridArrangement.swapped(layout, panes[0].id.uuidString, panes[2].id.uuidString)
         check(swapped?.panes.map(\.name) == ["a3", "a2", "a1", "a4"], "intercambia dos agentes guardados")
         check(GridArrangement.swapped(layout, panes[0].id.uuidString, "") == nil, "no intercambia paneles sin guardar")
+
+        // Arrastrar un cuadro a cualquier lugar del grid.
+        check(PaneDropEdge.at(x: 0.5, y: 0.5) == .center && PaneDropEdge.at(x: 0.1, y: 0.5) == .left &&
+              PaneDropEdge.at(x: 0.9, y: 0.4) == .right && PaneDropEdge.at(x: 0.5, y: 0.05) == .top &&
+              PaneDropEdge.at(x: 0.6, y: 0.95) == .bottom, "zona donde se suelta")
+        let (a1, a2, a3, a4) = (panes[0].id, panes[1].id, panes[2].id, panes[3].id)
+        check(layout.moving(a1, onto: a4, at: .center).panes.map(\.name) == ["a4", "a2", "a3", "a1"], "al centro intercambia")
+        let right = layout.moving(a1, onto: a4, at: .right)
+        check(right.panes.map(\.name) == ["a2", "a3", "a4", "a1"], "a la derecha queda después: \(right.panes.map(\.name))")
+        if case .split(let top) = right, case .pane(let only) = top.first {
+            check(only.id == a2, "el hueco que deja se cierra")
+        } else { check(false, "el hueco que deja se cierra") }
+        let above = layout.moving(a3, onto: a2, at: .top)
+        check(above.panes.map(\.name) == ["a1", "a3", "a2", "a4"] && above.panes.count == 4, "arriba queda antes")
+        check(layout.moving(a1, onto: a1, at: .left) == layout, "soltar sobre sí mismo no cambia nada")
+        check(layout.moving(UUID(), onto: a1, at: .left) == layout, "un panel desconocido no cambia nada")
+        // Adónde cae el cuadro según dónde se suelta.
+        let grid = CGRect(x: 18, y: 18, width: 400, height: 300)
+        let frames: [UUID: CGRect] = [a1: CGRect(x: 18, y: 18, width: 196, height: 300),
+                                      a2: CGRect(x: 222, y: 18, width: 196, height: 300)]
+        check(PaneDropTarget.resolve(CGPoint(x: 116, y: 168), frames: frames, grid: grid, dragging: a2) == .pane(a1, .center), "al centro de otro")
+        check(PaneDropTarget.resolve(CGPoint(x: 30, y: 168), frames: frames, grid: grid, dragging: a2) == .pane(a1, .left), "a la orilla de otro")
+        check(PaneDropTarget.resolve(CGPoint(x: 116, y: 168), frames: frames, grid: grid, dragging: a1) == nil, "sobre sí mismo no hace nada")
+        check(PaneDropTarget.resolve(CGPoint(x: 218, y: 168), frames: frames, grid: grid, dragging: a1) == nil, "sobre el divisor no hace nada")
+        check(PaneDropTarget.resolve(CGPoint(x: 200, y: 330), frames: frames, grid: grid, dragging: a1) == .grid(.bottom), "en el margen de abajo")
+        check(PaneDropTarget.resolve(CGPoint(x: 200, y: 600), frames: frames, grid: grid, dragging: a1) == .grid(.bottom), "más abajo del grid")
+        check(PaneDropTarget.resolve(CGPoint(x: -40, y: 10), frames: frames, grid: grid, dragging: a1) == .grid(.left), "fuera a la izquierda")
+        check(PaneDropTarget.grid(.bottom).applied(to: layout, moving: a4).panes == layout.movingToEdge(a4, .bottom).panes &&
+              PaneDropTarget.pane(a4, .center).applied(to: layout, moving: a1) == layout.moving(a1, onto: a4, at: .center),
+              "aplica el destino")
+        // Soltar en la orilla del grid: ocupa toda la fila de abajo.
+        let bottomRow = layout.movingToEdge(a4, .bottom)
+        if case .split(let row) = bottomRow, !row.sideBySide, case .pane(let p) = row.second {
+            check(p.id == a4 && row.first.panes.map(\.name) == ["a1", "a2", "a3"] && abs(row.ratio - 0.5) < 0.01,
+                  "toda la fila de abajo: \(row.ratio)")
+        } else { check(false, "toda la fila de abajo") }
+        let rows3 = GridArrangement.rows.layout(Array(panes.prefix(3)))
+        if case .split(let row) = rows3.movingToEdge(a1, .top) {
+            check(abs(row.ratio - 1.0 / 3) < 0.01, "una fila más ocupa lo mismo que las otras: \(row.ratio)")
+        }
+        if case .split(let column) = layout.movingToEdge(a1, .left) {
+            check(column.sideBySide && column.first == .pane(panes[0]), "toda la columna izquierda")
+        } else { check(false, "toda la columna izquierda") }
+        check(layout.movingToEdge(a1, .center) == layout && Node.pane(panes[0]).movingToEdge(a1, .bottom) == .pane(panes[0]),
+              "sin orilla o con un solo panel no cambia")
+        let single = Node.pane(panes[0]).moving(a1, onto: a1, at: .right)
+        check(single.panes.count == 1, "un solo panel")
     }
 
     static func testTerminalReplies() {

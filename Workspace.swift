@@ -626,7 +626,7 @@ struct WorkspaceView: View {
             }
             Text("Arrastra un proyecto a un cuadro o haz clic para elegir carpeta y agente.")
                 .font(.caption).foregroundStyle(.secondary)
-            GridView(node: value.layout, session: session, store: store, selected: selected)
+            GridEditor(session: session, store: store, selected: selected)
                 .frame(minHeight: 220, maxHeight: .infinity)
             HStack {
                 Button("Guardar") { saveDraft(value.id) }
