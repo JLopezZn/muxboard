@@ -1133,7 +1133,74 @@ struct Tests {
         try testIdleIndicators(root: root, socket: socket)
         try testWorktrees()
         testTmuxSessions()
+        try testUpdater()
         print("OK")
+    }
+
+    /// «Actualizar Muxboard» con un GitHub de mentira (repo bare) y un build.sh falso.
+    static func testUpdater() throws {
+        let base = URL(fileURLWithPath: Worktrees.real(FileManager.default.temporaryDirectory.path))
+            .appendingPathComponent("muxboard-update-\(UUID().uuidString)").path
+        defer { try? FileManager.default.removeItem(atPath: base) }
+        for (key, value) in ["GIT_AUTHOR_NAME": "Prueba", "GIT_AUTHOR_EMAIL": "prueba@example.com",
+                             "GIT_COMMITTER_NAME": "Prueba", "GIT_COMMITTER_EMAIL": "prueba@example.com",
+                             "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"] { setenv(key, value, 1) }
+        let fm = FileManager.default
+        let seed = base + "/semilla", remote = base + "/github.git", source = base + "/codigo", other = base + "/otro"
+        let install = base + "/Escritorio"
+        try fm.createDirectory(atPath: seed, withIntermediateDirectories: true)
+        try fm.createDirectory(atPath: install, withIntermediateDirectories: true)
+        try Worktrees.git(seed, ["init", "-q", "-b", "main"])
+        // build.sh falso: anota la carpeta destino y la versión del código, como si instalara.
+        try "#!/bin/bash\necho \"$1\" > \"$1/instalado\"; cat version >> \"$1/instalado\"; echo 'Versión anterior conservada en '\"$1\"'/.muxboard-install.ABC/Muxboard anterior.app'\n"
+            .write(toFile: seed + "/build.sh", atomically: true, encoding: .utf8)
+        try "1\n".write(toFile: seed + "/version", atomically: true, encoding: .utf8)
+        try Worktrees.git(seed, ["add", "."])
+        try Worktrees.git(seed, ["commit", "-q", "-m", "inicio"])
+        try Worktrees.git(base, ["clone", "-q", "--bare", seed, remote])
+        try Worktrees.git(base, ["clone", "-q", remote, source])
+        try Worktrees.git(base, ["clone", "-q", remote, other])
+
+        check(Updater.source(info: ["MuxboardSource": source]) == source, "reconoce la carpeta del código")
+        check(Updater.source(info: ["MuxboardSource": base + "/no-existe"]) == nil && Updater.source(info: [:]) == nil,
+              "sin carpeta de código no ofrece actualizar")
+        check(try Updater.check(source: source).commits.isEmpty, "sin cambios en GitHub está al día")
+
+        try "2\n".write(toFile: other + "/version", atomically: true, encoding: .utf8)
+        try Worktrees.git(other, ["commit", "-q", "-am", "feat: versión 2"])
+        try "3\n".write(toFile: other + "/version", atomically: true, encoding: .utf8)
+        try Worktrees.git(other, ["commit", "-q", "-am", "fix: versión 3"])
+        try Worktrees.git(other, ["push", "-q", "origin", "main"])
+        let pending = try Updater.check(source: source)
+        check(pending.commits == ["fix: versión 3", "feat: versión 2"] && pending.upstream == "origin/main",
+              "encuentra los commits nuevos de GitHub: \(pending)")
+
+        try "local\n".write(toFile: source + "/version", atomically: true, encoding: .utf8)
+        check(Updater.blocker(source: source) != nil && (try? Updater.update(source: source, installDir: install)) == nil &&
+              !fm.fileExists(atPath: install + "/instalado"),
+              "no actualiza si el código tiene cambios sin commit")
+        try Worktrees.git(source, ["checkout", "--", "version"])
+        try "nota\n".write(toFile: source + "/nota-sin-seguimiento.txt", atomically: true, encoding: .utf8)
+        check(Updater.blocker(source: source) == nil, "un archivo nuevo sin seguimiento no impide actualizar")
+
+        let output = try Updater.update(source: source, installDir: install)
+        check((try? String(contentsOfFile: install + "/instalado", encoding: .utf8)) == install + "\n3\n",
+              "baja los cambios y compila con el destino de la app")
+        check(try Updater.check(source: source).commits.isEmpty, "después de actualizar queda al día")
+        check(Updater.previousInstall(in: output) == install + "/.muxboard-install.ABC",
+              "encuentra la copia anterior para mandarla a la Papelera")
+        check(Updater.previousInstall(in: "Versión anterior conservada en /Users/x/Documentos/Muxboard anterior.app") == nil,
+              "solo manda a la Papelera carpetas de instalación de Muxboard")
+
+        try "#!/bin/bash\necho 'error: falló la compilación'; exit 1\n".write(toFile: other + "/build.sh", atomically: true, encoding: .utf8)
+        try Worktrees.git(other, ["commit", "-q", "-am", "rompe build"])
+        try Worktrees.git(other, ["push", "-q", "origin", "main"])
+        _ = try Updater.check(source: source)
+        var failure = ""
+        do { try Updater.update(source: source, installDir: install) } catch { failure = error.localizedDescription }
+        check(failure.contains("no se pudo compilar") && failure.contains("falló la compilación") &&
+              (try? String(contentsOfFile: install + "/instalado", encoding: .utf8)) == install + "\n3\n",
+              "si la compilación falla lo explica y la app instalada no cambia: \(failure)")
     }
 
     /// Selector de grids: separa guardadas, de Muxboard sin guardar y otras de tmux (servidor aislado).

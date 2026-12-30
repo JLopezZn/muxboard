@@ -31,6 +31,9 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
+# Para «Actualizar Muxboard»: de qué carpeta y commit se compiló esta copia (solo en tu Mac).
+plutil -insert MuxboardSource -string "$(pwd -P)" "$APP/Contents/Info.plist"
+plutil -insert MuxboardCommit -string "$(git rev-parse HEAD 2>/dev/null || echo desconocido)" "$APP/Contents/Info.plist"
 codesign --force --sign - "$APP"
 mkdir -p "$DEST"
 DEST="$(cd "$DEST" && pwd -P)"

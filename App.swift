@@ -361,6 +361,10 @@ struct MuxboardApp: App {
             CommandGroup(replacing: .saveItem) {
                 Button("Guardar sesión") { store.save() }.keyboardShortcut("s")
             }
+            CommandGroup(after: .appInfo) {
+                Button("Buscar actualizaciones…") { UpdateModel.shared.buttonPressed() }
+                    .disabled(UpdateModel.shared.source == nil)
+            }
         }
     }
 }
@@ -384,6 +388,7 @@ struct MainView: View {
                 }
                 .pickerStyle(.segmented)
                 .frame(width: 290)
+                UpdateButton(model: UpdateModel.shared)
                 Button { darkAppearance.toggle() } label: {
                     Image(systemName: darkAppearance ? "sun.max" : "moon.stars")
                 }

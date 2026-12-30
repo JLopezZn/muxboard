@@ -18,6 +18,10 @@ Requiere macOS 14+, `tmux` (`brew install tmux`) y las Command Line Tools (`xcod
 ./test.sh    # prueba la app y la generación de sesiones en un tmux aislado
 ```
 
+### Actualizar
+
+La copia instalada con `build.sh` recuerda la carpeta de su código. El botón **↓** junto al de tema (o **Muxboard → Buscar actualizaciones…**) revisa GitHub al abrir y cada 30 minutos; si hay cambios se pone azul con el número de commits. Al aceptar, baja los cambios (solo fast-forward), ejecuta `build.sh` para reinstalar la app donde está y ofrece reiniciarla; tus sesiones de tmux siguen corriendo. No actualiza si el código tiene cambios sin commit. Si el código está en una carpeta protegida (Descargas, Documentos, Escritorio), macOS puede pedir permiso para que Muxboard la lea.
+
 ## Uso
 
 ### Espacio de trabajo
