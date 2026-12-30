@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Muxboard · Manual de usuario</title>
+<style>
+  body { max-width: 900px; margin: 0 auto; padding: 24px; background: #111; color: #e6e6e6; font: 17px/1.55 -apple-system, sans-serif; }
+  h1 { margin-bottom: 4px; }
+  h2 { margin-top: 48px; padding-top: 16px; border-top: 1px solid #333; }
+  img { display: block; max-width: 100%; margin: 12px 0; border: 1px solid #333; border-radius: 8px; }
+  a { color: #6cb6ff; }
+  kbd, code { background: #2a2a2a; border-radius: 4px; padding: 1px 6px; font-size: 0.9em; }
+  table { border-collapse: collapse; width: 100%; }
+  td, th { border: 1px solid #333; padding: 8px 10px; text-align: left; vertical-align: top; }
+  .nota { background: #1c2b3a; border-radius: 8px; padding: 10px 14px; }
+</style>
+</head>
+<body>
+
+<h1>Muxboard: manual de usuario</h1>
+<p>Una sola ventana de VS Code para ver tu código y tener varios agentes trabajando, cada uno en su proyecto. Todo se hace con clics.</p>
+<p class="nota">Las capturas usan proyectos de ejemplo y un Copilot de demostración. Con tus proyectos verás el Copilot real.</p>
+
+<h2>La pantalla</h2>
+<img src="01-pantalla.png" alt="Panel a la izquierda, código al centro y agentes a la derecha">
+<table>
+  <tr><th>Parte</th><th>Para qué sirve</th></tr>
+  <tr><td><b>1. Panel Proyectos</b></td><td><b>Grids</b>: tus grupos de agentes.<br><b>Agentes</b>: los que hay en el grid actual.<br><b>Carpetas</b>: tus proyectos.</td></tr>
+  <tr><td><b>2. Código</b></td><td>Los archivos de la carpeta que elegiste.</td></tr>
+  <tr><td><b>3. Agentes</b></td><td>Un cuadro por agente. La etiqueta amarilla dice en qué carpeta trabaja.</td></tr>
+</table>
+<p><b>Los botones aparecen al pasar el mouse sobre un renglón.</b></p>
+
+<h2>Paso 1. Abrir el panel</h2>
+<p>Abajo a la izquierda de VS Code, clic en <b>Proyectos</b>.</p>
+<img src="02-abrir.png" alt="Botón Proyectos en la barra de estado">
+<p>Si no estás en la ventana <b>muxboard (Workspace)</b>, al hacer clic en una carpeta se abre esa ventana. Trabaja siempre ahí.</p>
+
+<h2>Paso 2. Agregar tus proyectos</h2>
+<p>En el renglón <b>Carpetas</b>, clic en el icono de la derecha y elige las carpetas. Solo se hace una vez.</p>
+<img src="03-carpetas.png" alt="Botón para agregar carpetas">
+
+<h2>Paso 3. Abrir un agente</h2>
+<p>Pasa el mouse sobre una carpeta y clic en <b>+</b>.</p>
+<img src="04-mas.png" alt="Botón más junto a la carpeta">
+<p>Elige el agente. Con <kbd>Enter</kbd> usas el primero, <code>copilot --allow-all</code>.</p>
+<img src="05-comando.png" alt="Lista de comandos de agente">
+<p>El agente aparece a la derecha. Repite el paso con otra carpeta y se acomodan solos.</p>
+<img src="06-grid.png" alt="Dos agentes en el grid">
+<p>Para hablar con un agente, haz clic dentro de su cuadro y escribe.</p>
+
+<h2>Ver el código y los cambios</h2>
+<p>Clic en una <b>carpeta</b> o en un <b>agente</b> del panel. Cambia el código de la izquierda y los agentes siguen trabajando.</p>
+<p>Para ver los archivos, abre la sección <b>AGENT-GRID (WORKSPACE)</b> del explorador.</p>
+<img src="07-codigo.png" alt="Archivos del proyecto a la izquierda">
+<p>Para ver qué modificó un agente, clic en el icono de <b>Source Control</b> y luego en el archivo. Funciona en carpetas con git.</p>
+<img src="08-cambios.png" alt="Diferencias de un archivo">
+<p>Para regresar al panel, clic en el icono de arriba a la izquierda (Explorer).</p>
+
+<h2>Mover un agente a otra carpeta</h2>
+<img src="09-mover.png" alt="Botón mover">
+<img src="10-mover-lista.png" alt="Lista de carpetas">
+<p class="nota">Mover <b>reinicia</b> el agente. Para recuperar la conversación escribe <code>/resume</code> en Copilot.</p>
+
+<h2>Cerrar un agente</h2>
+<p>Clic en <b>✕</b> y confirma.</p>
+<img src="11-cerrar.png" alt="Botón cerrar agente">
+<img src="12-cerrar-confirmar.png" alt="Confirmación para cerrar">
+
+<h2>Grids: varios grupos de agentes</h2>
+<p>Un grid es un grupo, por ejemplo uno por cliente o por tarea. Para crear otro, clic en <b>+</b> junto a <b>Grids</b>, escribe el nombre, presiona <kbd>Enter</kbd> y elige carpeta y agente.</p>
+<img src="13-nuevo-grid.png" alt="Nombre del grid nuevo">
+<p>Para cambiar de grid, clic en su nombre. Los demás siguen corriendo. La palomita marca el que estás viendo.</p>
+<img src="14-cambiar-grid.png" alt="Dos grids en el panel">
+<p>Para borrar un grid y cerrar todos sus agentes, usa el bote de basura.</p>
+<img src="15-borrar.png" alt="Botón borrar grid">
+<img src="16-borrar-confirmar.png" alt="Confirmación para terminar el grid">
+<p>Si borras el grid que estás viendo, queda como <i>apagado</i> hasta que elijas otro.</p>
+
+<h2>Si algo falla</h2>
+<table>
+  <tr><th>Problema</th><th>Solución</th></tr>
+  <tr><td>No veo el panel Proyectos</td><td>Clic en <b>Proyectos</b>, abajo a la izquierda.</td></tr>
+  <tr><td>Cerré la pestaña de los agentes</td><td>Siguen corriendo. Clic en el nombre del grid o en el icono de terminal del encabezado Proyectos.</td></tr>
+  <tr><td>Cerré VS Code</td><td>Los agentes siguen corriendo. Vuelve a abrirlo. Si reinicias la Mac sí se pierden.</td></tr>
+  <tr><td>Los botones no hacen nada o pide confianza</td><td>Clic en <b>Confiar…</b> y confía en la ventana.</td></tr>
+  <tr><td>Quiero ver un agente en grande</td><td>Clic en su cuadro, presiona <kbd>Ctrl</kbd>+<kbd>B</kbd>, suelta y presiona <kbd>Z</kbd>. Repite para volver.</td></tr>
+  <tr><td>Acabo de actualizar la extensión</td><td><kbd>Cmd</kbd>+<kbd>Shift</kbd>+<kbd>P</kbd> → <b>Developer: Reload Window</b>.</td></tr>
+</table>
+
+</body>
+</html>

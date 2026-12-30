@@ -1,0 +1,990 @@
+import AppKit
+import SwiftUI
+import UniformTypeIdentifiers
+
+// MARK: - Estado
+
+struct PendingProjectDrop: Identifiable {
+    let id = UUID()
+    let sessionID: UUID
+    let paneID: UUID
+    let folder: String
+    let initialName: String
+}
+
+enum LiveAgentSaveResult {
+    case saved, untracked, failed
+}
+
+final class Store: ObservableObject {
+    static let shared: Store = {
+        LegacyData.migrate()
+        return Store()
+    }()
+
+    @Published var drafts: [Session] = []
+    @Published private(set) var saved: [UUID: Session] = [:]
+    @Published var selection: UUID?
+    @Published var paneSelection: UUID?
+    @Published var pendingProjectDrop: PendingProjectDrop?
+    @Published var running: Set<String> = []
+    @Published var message: String?
+    @Published var notice: String?
+    @Published var recentFolders = UserDefaults.standard.stringArray(forKey: "recentFolders") ?? [] {
+        didSet { UserDefaults.standard.set(recentFolders, forKey: "recentFolders") }
+    }
+
+    @Published var commands = UserDefaults.standard.data(forKey: "commands")
+        .flatMap { try? JSONDecoder().decode([AgentCommand].self, from: $0) } ?? AgentCommand.defaults {
+        didSet { UserDefaults.standard.set(try? JSONEncoder().encode(commands), forKey: "commands") }
+    }
+
+    func remember(_ folders: [String]) { recentFolders = Folders.adding(folders, to: recentFolders) }
+    private func folders(of s: Session) -> [String] { [s.folder] + s.layout.panes.map(\.folder) }
+
+    private let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("Muxboard")
+    private var file: URL { directory.appendingPathComponent("sessions.json") }
+
+    let tmuxPath = (["MUXBOARD_TMUX_PATH", "AGENT_GRID_TMUX_PATH"].compactMap { ProcessInfo.processInfo.environment[$0] }
+        + ["/opt/homebrew/bin/tmux", "/usr/local/bin/tmux", "/usr/bin/tmux"])
+        .first { FileManager.default.isExecutableFile(atPath: $0) }
+
+    private init() {
+        if FileManager.default.fileExists(atPath: file.path) {
+            do {
+                drafts = try JSONDecoder().decode([Session].self, from: Data(contentsOf: file))
+                saved = Dictionary(uniqueKeysWithValues: drafts.map { ($0.id, $0) })
+            } catch {
+                let backup = directory.appendingPathComponent("sessions.\(Int(Date().timeIntervalSince1970)).bak")
+                try? FileManager.default.moveItem(at: file, to: backup)
+                message = "No pude leer tus sesiones guardadas. Se respaldaron en \(backup.path)."
+            }
+        }
+        if drafts.isEmpty { drafts = [Session.new(name: "agentes")] }
+        selection = drafts.first?.id
+        // La primera vez, parte de las carpetas de las sesiones ya guardadas.
+        if UserDefaults.standard.object(forKey: "recentFolders") == nil {
+            remember(drafts.flatMap { folders(of: $0) })
+        }
+        refreshRunning()
+    }
+
+    var index: Int? { drafts.firstIndex { $0.id == selection } }
+    var hasUnsaved: Bool { drafts.contains { isDirty($0) } }
+    func isDirty(_ s: Session) -> Bool { saved[s.id] != s }
+
+    func recordLiveAgent(_ pane: Pane, sessionName: String) -> LiveAgentSaveResult {
+        guard let original = saved.values.first(where: { $0.tmuxName == sessionName }),
+              let index = drafts.firstIndex(where: { $0.id == original.id }) else { return .untracked }
+        var updated = original
+        updated.appendLivePane(pane)
+        drafts[index].appendLivePane(pane)
+        saved[original.id] = updated
+        do {
+            try persist()
+            remember([pane.folder])
+            return .saved
+        } catch {
+            saved[original.id] = original
+            return .failed
+        }
+    }
+
+    func recordRemovedAgent(_ paneID: UUID?, sessionName: String) -> LiveAgentSaveResult {
+        guard let original = saved.values.first(where: { $0.tmuxName == sessionName }) else { return .untracked }
+        guard let index = drafts.firstIndex(where: { $0.id == original.id }),
+              let (updated, draft) = LiveRemoval.updating(saved: original, draft: drafts[index], paneID: paneID)
+        else { return .failed }
+        drafts[index] = draft
+        saved[original.id] = updated
+        do {
+            try persist()
+            return .saved
+        } catch {
+            saved[original.id] = original
+            return .failed
+        }
+    }
+
+    private func persist() throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let list = drafts.compactMap { saved[$0.id] }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .prettyPrinted
+        try encoder.encode(list).write(to: file, options: .atomic)
+    }
+
+    @discardableResult
+    func save(_ id: UUID? = nil) -> Bool {
+        guard let session = drafts.first(where: { $0.id == (id ?? selection) }) else { return false }
+        if session.name.trimmingCharacters(in: .whitespaces).isEmpty {
+            message = "Ponle un nombre a la sesión."
+            return false
+        }
+        if saved.values.contains(where: { $0.id != session.id && $0.tmuxName == session.tmuxName }) {
+            message = "Ya existe otra sesión guardada llamada \"\(session.tmuxName)\"."
+            return false
+        }
+        let previous = saved[session.id]
+        saved[session.id] = session
+        do {
+            try persist()
+            remember(folders(of: session))
+            return true
+        } catch {
+            saved[session.id] = previous
+            message = "No se pudo guardar: \(error.localizedDescription)"
+            return false
+        }
+    }
+
+    private func freeName(_ base: String) -> String {
+        var name = base
+        var n = 2
+        while drafts.contains(where: { $0.name == name }) {
+            name = "\(base)-\(n)"
+            n += 1
+        }
+        return name
+    }
+
+    @discardableResult
+    func add(quick: Bool = false) -> UUID {
+        let name = freeName("sesion")
+        let session = quick ? Session.quick(name: name) : Session.new(name: name)
+        drafts.append(session)
+        selection = session.id
+        paneSelection = nil
+        return session.id
+    }
+
+    func prepareProjectDrop(_ folder: String, sessionID: UUID, paneID: UUID) {
+        guard let draft = drafts.first(where: { $0.id == sessionID }),
+              let pane = draft.layout.panes.first(where: { $0.id == paneID }) else { return }
+        pendingProjectDrop = PendingProjectDrop(sessionID: sessionID, paneID: paneID,
+                                                folder: folder, initialName: pane.name)
+    }
+
+    @discardableResult
+    func configureDroppedProject(_ drop: PendingProjectDrop, name: String, command: String) -> Bool {
+        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, WorkspaceFiles.projectPath(URL(fileURLWithPath: drop.folder)) != nil,
+              let index = drafts.firstIndex(where: { $0.id == drop.sessionID }),
+              drafts[index].layout.panes.contains(where: { $0.id == drop.paneID }) else { return false }
+        drafts[index].layout = drafts[index].layout.configuringAgent(drop.paneID, name: name,
+                                                                      command: command, folder: drop.folder)
+        selection = drop.sessionID
+        paneSelection = drop.paneID
+        return true
+    }
+
+    func duplicate(_ id: UUID) {
+        guard var copy = drafts.first(where: { $0.id == id }) else { return }
+        copy.id = UUID()
+        copy.name = freeName(copy.name + "-copia")
+        drafts.append(copy)
+        selection = copy.id
+    }
+
+    func delete(_ id: UUID) {
+        drafts.removeAll { $0.id == id }
+        saved[id] = nil
+        do { try persist() } catch { message = "No se pudo guardar: \(error.localizedDescription)" }
+        if drafts.isEmpty { add() }
+        if selection == id { selection = drafts.first?.id }
+    }
+
+    func revert() {
+        guard let i = index, let original = saved[drafts[i].id] else { return }
+        drafts[i] = original
+    }
+
+    // MARK: tmux
+
+    private func tmux(_ args: [String]) -> Int32 {
+        guard let tmuxPath else { return -1 }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: tmuxPath)
+        process.arguments = args
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        do { try process.run() } catch { return -1 }
+        process.waitUntilExit()
+        return process.terminationStatus
+    }
+
+    func isRunning(_ name: String) -> Bool { tmux(["has-session", "-t", "=\(name)"]) == 0 }
+
+    func refreshRunning() {
+        let names = Set(drafts.map(\.tmuxName))
+        DispatchQueue.global(qos: .utility).async {
+            let found = names.filter { self.isRunning($0) }
+            DispatchQueue.main.async { if self.running != found { self.running = found } }
+        }
+    }
+
+    func kill(_ name: String) {
+        _ = tmux(["kill-session", "-t", "=\(name)"])
+        refreshRunning()
+    }
+
+    /// Guarda y suma los paneles nuevos a la sesión corriendo, sin cerrar los agentes.
+    @discardableResult
+    func applyLive() -> Bool {
+        guard let i = index, let tmuxPath, save() else { return false }
+        do {
+            let added = try LiveSession(tmux: [tmuxPath]).apply(drafts[i])
+            notice = added == 0 ? "Grid actualizado." : "Paneles agregados: \(added)."
+            return true
+        } catch {
+            message = error.localizedDescription
+            return false
+        }
+    }
+
+    /// Guarda, genera el script y lo ejecuta en Terminal. Si la sesión ya existe, se conecta a ella.
+    func launch(recreate: Bool) {
+        guard let i = index else { return }
+        let session = drafts[i]
+        guard let tmuxPath else {
+            message = "No encontré tmux. Instálalo con: brew install tmux"
+            return
+        }
+        let attaching = !recreate && isRunning(session.tmuxName)
+        if !attaching, !session.missingFolders.isEmpty {
+            message = "Estas carpetas no existen:\n" + session.missingFolders.joined(separator: "\n")
+            return
+        }
+        guard save() else { return }
+        if recreate { kill(session.tmuxName) }
+        do {
+            let run = directory.appendingPathComponent("run")
+            try FileManager.default.createDirectory(at: run, withIntermediateDirectories: true)
+            let script = run.appendingPathComponent("\(session.id.uuidString).command")
+            let profile = run.appendingPathComponent("\(TmuxScript.profileName(session)).terminal")
+            try TmuxScript.profile(session).write(to: profile, options: .atomic)
+            try TmuxScript.build(session, tmux: [tmuxPath], profile: profile.path).write(to: script, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
+            let terminal = URL(fileURLWithPath: "/System/Applications/Utilities/Terminal.app")
+            NSWorkspace.shared.open([script], withApplicationAt: terminal, configuration: .init()) { _, error in
+                if let error {
+                    DispatchQueue.main.async { self.message = "No se pudo abrir Terminal: \(error.localizedDescription)" }
+                }
+            }
+        } catch {
+            message = "No se pudo abrir la sesión: \(error.localizedDescription)"
+        }
+    }
+}
+
+// MARK: - App
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        let store = Store.shared
+        guard store.hasUnsaved else { return .terminateNow }
+        let alert = NSAlert()
+        alert.messageText = "Hay sesiones sin guardar"
+        alert.addButton(withTitle: "Guardar")
+        alert.addButton(withTitle: "Cancelar")
+        alert.addButton(withTitle: "Salir sin guardar")
+        switch alert.runModal() {
+        case .alertFirstButtonReturn:
+            let pending = store.drafts.filter { store.isDirty($0) }
+            return pending.allSatisfy { store.save($0.id) } ? .terminateNow : .terminateCancel
+        case .alertThirdButtonReturn: return .terminateNow
+        default: return .terminateCancel
+        }
+    }
+}
+
+/// La app se llamaba «Agent Grid». La primera vez que abre Muxboard copia sus datos
+/// (sesiones guardadas y preferencias); los originales se quedan intactos como respaldo.
+enum LegacyData {
+    static let oldBundleID = "local.agentgrid"
+    static let keys = ["recentFolders", "commands", "workspaceFolders", "NSWindow Frame main"]
+
+    static func migrate() {
+        let fm = FileManager.default
+        let support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        let old = support.appendingPathComponent("AgentGrid")
+        let new = support.appendingPathComponent("Muxboard")
+        if !fm.fileExists(atPath: new.path), fm.fileExists(atPath: old.path) {
+            try? fm.copyItem(at: old, to: new)
+        }
+        let defaults = UserDefaults.standard
+        guard !defaults.bool(forKey: "migratedFromAgentGrid") else { return }
+        if let legacy = UserDefaults(suiteName: oldBundleID) {
+            for key in keys where defaults.object(forKey: key) == nil {
+                if let value = legacy.object(forKey: key) { defaults.set(value, forKey: key) }
+            }
+        }
+        defaults.set(true, forKey: "migratedFromAgentGrid")
+    }
+}
+
+@main
+struct MuxboardApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
+    @ObservedObject private var store = Store.shared
+
+    init() {
+        let sessions = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Muxboard/sessions.json")
+        if let result = CLI.run(Array(CommandLine.arguments.dropFirst()), sessions: sessions, tmux: Store.shared.tmuxPath) {
+            print(result.output)
+            exit(result.status)
+        }
+    }
+
+    var body: some Scene {
+        Window("Muxboard", id: "main") {
+            MainView(store: store)
+                .frame(minWidth: 1040, minHeight: 620)
+        }
+        .defaultSize(width: 1240, height: 760)
+        .commands {
+            CommandGroup(replacing: .newItem) {
+                Button("Nueva sesión") { store.add() }.keyboardShortcut("n")
+            }
+            CommandGroup(replacing: .saveItem) {
+                Button("Guardar sesión") { store.save() }.keyboardShortcut("s")
+            }
+        }
+    }
+}
+
+// MARK: - Vistas
+
+struct MainView: View {
+    @ObservedObject var store: Store
+    @StateObject private var workspaceModel = WorkspaceModel()
+    @State private var workspace = true
+    @AppStorage("darkAppearance") private var darkAppearance = true
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("Muxboard").font(.headline)
+                Spacer()
+                Picker("Vista", selection: $workspace) {
+                    Text("Espacio de trabajo").tag(true)
+                    Text("Sesiones").tag(false)
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 290)
+                Button { darkAppearance.toggle() } label: {
+                    Image(systemName: darkAppearance ? "sun.max" : "moon.stars")
+                }
+                .help(darkAppearance ? "Usar tema claro" : "Usar tema oscuro")
+            }
+            .padding(10)
+            Divider()
+            if workspace {
+                WorkspaceView(store: store, model: workspaceModel)
+            } else {
+                ContentView(store: store)
+            }
+        }
+        .modifier(AppAppearance(dark: darkAppearance))
+        .tint(.blue)
+        .sheet(item: $store.pendingProjectDrop) { drop in
+            ProjectAgentSheet(drop: drop, store: store)
+        }
+    }
+}
+
+func chooseFolder(start: String) -> String? {
+    let panel = NSOpenPanel()
+    panel.canChooseDirectories = true
+    panel.canChooseFiles = false
+    panel.canCreateDirectories = true
+    panel.prompt = "Elegir"
+    if !start.isEmpty {
+        panel.directoryURL = URL(fileURLWithPath: (start as NSString).expandingTildeInPath)
+    }
+    guard panel.runModal() == .OK, let chosen = panel.url?.path else { return nil }
+    let path = (chosen as NSString).abbreviatingWithTildeInPath
+    Store.shared.remember([path])
+    return path
+}
+
+struct RecentFolders: View {
+    @ObservedObject var store = Store.shared
+    let pick: (String) -> Void
+    @State private var open = false
+
+    var body: some View {
+        Button { open.toggle() } label: { Label("Recientes", systemImage: "clock") }
+            .popover(isPresented: $open, arrowEdge: .bottom) {
+                RecentFolderList(store: store) { folder in
+                    pick(folder)
+                    open = false
+                }
+            }
+    }
+}
+
+struct RecentFolderList: View {
+    @ObservedObject var store: Store
+    let pick: (String) -> Void
+
+    var body: some View {
+        if store.recentFolders.isEmpty {
+            Text("Aquí aparecerán las carpetas que uses.").foregroundStyle(.secondary).padding(14)
+        } else {
+            ScrollView {
+                VStack(spacing: 2) {
+                    ForEach(store.recentFolders, id: \.self) { folder in
+                        HStack {
+                            Button { pick(folder) } label: {
+                                Label(folder, systemImage: "folder")
+                                    .lineLimit(1).truncationMode(.head)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .contentShape(Rectangle())
+                            }
+                            .help(folder)
+                            Button { store.recentFolders.removeAll { $0 == folder } } label: {
+                                Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                            }
+                            .help("Quitar de la lista (no borra la carpeta)")
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.vertical, 4)
+                    }
+                }
+                .padding(10)
+            }
+            .frame(width: 420, height: min(320, CGFloat(store.recentFolders.count) * 28 + 20))
+        }
+    }
+}
+
+struct ContentView: View {
+    @ObservedObject var store: Store
+    @State private var toDelete: Session?
+    @State private var askRunning = false
+    private let timer = Timer.publish(every: 3, on: .main, in: .common).autoconnect()
+
+    var body: some View {
+        NavigationSplitView {
+            sidebar.navigationSplitViewColumnWidth(min: 180, ideal: 210)
+        } detail: {
+            if let i = store.index {
+                detail($store.drafts[i])
+            }
+        }
+        .onReceive(timer) { _ in store.refreshRunning() }
+        .alert("Muxboard", isPresented: Binding(get: { store.message != nil }, set: { if !$0 { store.message = nil } })) {
+            Button("OK") {}
+        } message: {
+            Text(store.message ?? "")
+        }
+        .confirmationDialog("¿Eliminar la sesión \"\(toDelete?.name ?? "")\"?",
+                            isPresented: Binding(get: { toDelete != nil }, set: { if !$0 { toDelete = nil } })) {
+            Button("Eliminar", role: .destructive) { if let s = toDelete { store.delete(s.id) } }
+        } message: {
+            Text("Se borra la configuración guardada. Si está corriendo en tmux, no se cierra.")
+        }
+    }
+
+    private var sidebar: some View {
+        List(selection: $store.selection) {
+            Section("Sesiones") {
+                ForEach(store.drafts) { s in
+                    HStack {
+                        Image(systemName: "circle.fill")
+                            .font(.system(size: 8))
+                            .foregroundStyle(store.running.contains(s.tmuxName) ? Color.green : Color.secondary.opacity(0.35))
+                        VStack(alignment: .leading) {
+                            Text(s.name.isEmpty ? "(sin nombre)" : s.name)
+                            Text("\(s.layout.panes.count) paneles" + (store.isDirty(s) ? " · sin guardar" : ""))
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    .tag(s.id)
+                    .contextMenu {
+                        Button("Duplicar") { store.duplicate(s.id) }
+                        Button("Eliminar…", role: .destructive) { toDelete = s }
+                    }
+                }
+            }
+        }
+        .onChange(of: store.selection) {
+            store.paneSelection = nil
+            store.notice = nil
+        }
+        .safeAreaInset(edge: .bottom) {
+            HStack {
+                Button { store.add() } label: { Label("Nueva", systemImage: "plus") }
+                Spacer()
+                Button { if let id = store.selection { store.duplicate(id) } } label: { Image(systemName: "plus.square.on.square") }
+                    .help("Duplicar sesión")
+                Button { toDelete = store.index.map { store.drafts[$0] } } label: { Image(systemName: "trash") }
+                    .help("Eliminar sesión")
+            }
+            .padding(10)
+        }
+    }
+
+    private func detail(_ session: Binding<Session>) -> some View {
+        let s = session.wrappedValue
+        let isRunning = store.running.contains(s.tmuxName)
+        let paneID = s.layout.panes.first { $0.id == store.paneSelection }?.id ?? s.layout.panes[0].id
+
+        return VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                TextField("Nombre de la sesión", text: session.name)
+                    .textFieldStyle(.roundedBorder).font(.title3).frame(maxWidth: 240)
+                Image(systemName: "folder")
+                TextField("Carpeta de la sesión", text: session.folder)
+                    .textFieldStyle(.roundedBorder)
+                RecentFolders { session.wrappedValue.folder = $0 }
+                Button("Elegir…") { if let p = chooseFolder(start: s.folder) { session.wrappedValue.folder = p } }
+            }
+            .padding([.horizontal, .top], 14)
+
+            HStack(spacing: 8) {
+                Text("Plantillas:").foregroundStyle(.secondary)
+                preset(session, "1", [1])
+                preset(session, "2 columnas", [1, 1])
+                preset(session, "2 filas", [1, 1], columns: false)
+                preset(session, "1 + 2", [1, 2])
+                preset(session, "2×2", [2, 2])
+                preset(session, "3×2", [2, 2, 2])
+                Spacer()
+                Toggle("Modo oscuro", isOn: Binding(get: { s.isDark }, set: { session.wrappedValue.dark = $0 }))
+                Picker("Fondo", selection: Binding(get: { s.backgroundOpacity }, set: { session.wrappedValue.opacity = $0 })) {
+                    Text("Sólido").tag(100)
+                    ForEach([95, 90, 80], id: \.self) { Text("\($0) % opaco").tag($0) }
+                }
+                .frame(width: 160)
+                .disabled(!s.isDark)
+                Toggle("Mouse en tmux", isOn: session.mouse)
+            }
+            .padding(14)
+
+            HSplitView {
+                GridView(node: s.layout, session: session, store: store, selected: paneID)
+                    .padding(10)
+                    .frame(minWidth: 460, maxWidth: .infinity, maxHeight: .infinity)
+                PaneEditor(session: session, paneID: paneID)
+                    .frame(minWidth: 260, idealWidth: 290, maxWidth: 380, maxHeight: .infinity)
+            }
+
+            Divider()
+            HStack {
+                if isRunning {
+                    Label("Corriendo en tmux", systemImage: "circle.fill").foregroundStyle(.green)
+                    Button("Terminar sesión", role: .destructive) { store.kill(s.tmuxName) }
+                    Button("Aplicar cambios en vivo") { store.applyLive() }
+                        .help("Agrega los paneles nuevos sin cerrar los agentes que ya corren")
+                }
+                if let notice = store.notice {
+                    Text(notice).foregroundStyle(.secondary).lineLimit(1)
+                }
+                Spacer()
+                Button("Descartar cambios") { store.revert() }
+                    .disabled(store.saved[s.id] == nil || !store.isDirty(s))
+                Button("Guardar") { store.save() }.disabled(!store.isDirty(s))
+                Button {
+                    if store.isRunning(s.tmuxName) { askRunning = true } else { store.launch(recreate: false) }
+                } label: {
+                    Label("Abrir sesión", systemImage: "play.fill").padding(.horizontal, 8)
+                }
+                .buttonStyle(.borderedProminent).controlSize(.large)
+                .keyboardShortcut(.return, modifiers: .command)
+            }
+            .padding(14)
+        }
+        .confirmationDialog("La sesión \"\(s.tmuxName)\" ya está corriendo", isPresented: $askRunning) {
+            Button("Agregar paneles nuevos y conectarme") { if store.applyLive() { store.launch(recreate: false) } }
+            Button("Conectarme sin cambios") { store.launch(recreate: false) }
+            Button("Reiniciar (cierra los agentes actuales)", role: .destructive) { store.launch(recreate: true) }
+        }
+    }
+
+    private func preset(_ session: Binding<Session>, _ title: String, _ counts: [Int], columns: Bool = true) -> some View {
+        Button(title) {
+            session.wrappedValue.layout = Node.grid(counts, columns: columns, reusing: session.wrappedValue.layout.panes)
+        }
+    }
+}
+
+struct GridView: View {
+    let node: Node
+    @Binding var session: Session
+    let store: Store
+    let selected: UUID
+
+    var body: some View {
+        switch node {
+        case .pane(let pane):
+            GridCell(pane: pane, session: $session, store: store, selected: selected)
+        case .split(let split):
+            GeometryReader { geo in
+                let total = split.sideBySide ? geo.size.width : geo.size.height
+                let first = max(0, (total - 8) * split.ratio)
+                let layout = split.sideBySide ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
+                layout {
+                    GridView(node: split.first, session: $session, store: store, selected: selected)
+                        .frame(width: split.sideBySide ? first : nil, height: split.sideBySide ? nil : first)
+                    divider(split, total: total)
+                    GridView(node: split.second, session: $session, store: store, selected: selected)
+                }
+                .coordinateSpace(name: split.id)
+            }
+        }
+    }
+
+    private func divider(_ split: Split, total: CGFloat) -> some View {
+        Rectangle()
+            .fill(Color.secondary.opacity(0.001))
+            .frame(width: split.sideBySide ? 8 : nil, height: split.sideBySide ? nil : 8)
+            .overlay(Capsule().fill(Color.secondary.opacity(0.4))
+                .frame(width: split.sideBySide ? 3 : 28, height: split.sideBySide ? 28 : 3))
+            .onHover { inside in
+                if inside { (split.sideBySide ? NSCursor.resizeLeftRight : NSCursor.resizeUpDown).push() } else { NSCursor.pop() }
+            }
+            .gesture(DragGesture(coordinateSpace: .named(split.id)).onChanged { value in
+                let position = split.sideBySide ? value.location.x : value.location.y
+                session.layout = session.layout.settingRatio(split.id, position / max(total, 1))
+            })
+    }
+
+}
+
+struct GridCell: View {
+    let pane: Pane
+    @Binding var session: Session
+    @ObservedObject var store: Store
+    let selected: UUID
+    @State private var editing = false
+    @State private var targeted = false
+    @State private var dropError: String?
+
+    var body: some View {
+        let isSelected = pane.id == selected
+        return tile
+        .background(RoundedRectangle(cornerRadius: 8).fill(isSelected ? Color.accentColor.opacity(0.14) : Color(nsColor: .controlBackgroundColor)))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(targeted || isSelected ? Color.accentColor : Color.secondary.opacity(0.3), lineWidth: targeted || isSelected ? 2 : 1))
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("\(pane.name), \(pane.command.isEmpty ? "terminal libre" : pane.command)")
+        .accessibilityAddTraits(.isButton)
+        .onTapGesture { store.paneSelection = pane.id; editing = true }
+        .popover(isPresented: $editing) {
+            QuickPaneEditor(session: $session, paneID: pane.id, store: store)
+        }
+        .onDrop(of: [UTType.fileURL], isTargeted: $targeted, perform: acceptDrop)
+        .alert("No se pudo asignar el proyecto", isPresented: Binding(get: { dropError != nil }, set: { if !$0 { dropError = nil } })) {
+            Button("OK") { dropError = nil }
+        } message: { Text(dropError ?? "") }
+    }
+
+    private var tile: some View {
+        VStack(spacing: 4) {
+            HStack(spacing: 6) {
+                Text(pane.name).font(.headline).lineLimit(1)
+                Spacer(minLength: 0)
+                button("rectangle.split.2x1", "Dividir a la derecha") { split(pane, sideBySide: true) }
+                button("rectangle.split.1x2", "Dividir abajo") { split(pane, sideBySide: false) }
+                button("xmark", "Quitar panel") {
+                    if let layout = session.layout.removing(pane.id) { session.layout = layout }
+                }
+                .disabled(session.layout.panes.count == 1)
+            }
+            Spacer(minLength: 0)
+            Text(pane.command.isEmpty ? "Terminal libre" : "$ " + pane.command)
+                .font(.system(.body, design: .monospaced)).lineLimit(2)
+            Label(pane.folder.isEmpty ? session.folder : pane.folder, systemImage: "folder")
+                .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.head)
+            Spacer(minLength: 0)
+            Text("Clic para configurar").font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .clipped()
+    }
+
+    private func acceptDrop(_ providers: [NSItemProvider]) -> Bool {
+        guard let provider = providers.first(where: { $0.canLoadObject(ofClass: NSURL.self) }) else { return false }
+        let sessionID = session.id
+        provider.loadObject(ofClass: NSURL.self) { value, _ in
+            DispatchQueue.main.async {
+                guard let url = value as? NSURL, let path = WorkspaceFiles.projectPath(url as URL) else {
+                    dropError = "Suelta una carpeta local válida."
+                    return
+                }
+                store.prepareProjectDrop(path, sessionID: sessionID, paneID: pane.id)
+            }
+        }
+        return true
+    }
+
+    private func button(_ icon: String, _ help: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) { Image(systemName: icon) }.buttonStyle(.borderless).help(help)
+    }
+
+    private func split(_ pane: Pane, sideBySide: Bool) {
+        var new = pane
+        new.id = UUID()
+        new.name = "Agente \(session.layout.panes.count + 1)"
+        session.layout = session.layout.splitting(pane.id, sideBySide: sideBySide, adding: new)
+        store.paneSelection = new.id
+    }
+}
+
+struct ProjectAgentSheet: View {
+    let drop: PendingProjectDrop
+    @ObservedObject var store: Store
+    @State private var name: String
+    @State private var selectedAgent = ""
+    @State private var error: String?
+
+    init(drop: PendingProjectDrop, store: Store) {
+        self.drop = drop
+        self.store = store
+        _name = State(initialValue: drop.initialName)
+    }
+
+    private var command: String? {
+        if selectedAgent == "terminal" { return "" }
+        return store.commands.first { $0.id.uuidString == selectedAgent && !$0.command.isEmpty }?.command
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Configurar agente").font(.title3.bold())
+                Label(URL(fileURLWithPath: drop.folder).lastPathComponent, systemImage: "folder.fill")
+                    .foregroundStyle(.secondary)
+                    .help(drop.folder)
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Nombre").font(.caption.bold()).foregroundStyle(.secondary)
+                TextField("Nombre del agente", text: $name)
+                    .textFieldStyle(.roundedBorder)
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Agente").font(.caption.bold()).foregroundStyle(.secondary)
+                Picker("Agente", selection: $selectedAgent) {
+                    Text("Selecciona un agente").tag("")
+                    ForEach(store.commands.filter { !$0.command.isEmpty }) { agent in
+                        Text(agent.title.isEmpty ? agent.command : agent.title).tag(agent.id.uuidString)
+                    }
+                    Text("Terminal libre").tag("terminal")
+                }
+                .labelsHidden()
+            }
+            if let error {
+                Text(error).font(.caption).foregroundStyle(.secondary)
+            }
+            HStack {
+                Spacer()
+                Button("Cancelar") { close() }.keyboardShortcut(.cancelAction)
+                Button("Asignar") {
+                    guard let command else { return }
+                    if store.configureDroppedProject(drop, name: name, command: command) {
+                        close()
+                    } else {
+                        error = "El proyecto o el panel ya no están disponibles."
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || command == nil)
+            }
+        }
+        .padding(20)
+        .frame(width: 350)
+        .onDisappear { close() }
+    }
+
+    private func close() {
+        if store.pendingProjectDrop?.id == drop.id {
+            store.pendingProjectDrop = nil
+        }
+    }
+}
+
+struct QuickPaneEditor: View {
+    @Binding var session: Session
+    let paneID: UUID
+    @ObservedObject var store: Store
+    @Environment(\.dismiss) private var dismiss
+
+    private func field(_ key: WritableKeyPath<Pane, String>) -> Binding<String> {
+        Binding(get: { session.layout.panes.first { $0.id == paneID }?[keyPath: key] ?? "" },
+                set: { value in
+                    session.layout = session.layout.mapPanes { pane in
+                        var pane = pane
+                        if pane.id == paneID { pane[keyPath: key] = value }
+                        return pane
+                    }
+                })
+    }
+
+    var body: some View {
+        let folders = UserDefaults.standard.stringArray(forKey: "workspaceFolders") ?? []
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Configurar panel").font(.headline)
+            TextField("Nombre", text: field(\.name))
+            VStack(alignment: .leading, spacing: 5) {
+                Text("PROYECTO").font(.caption.bold()).foregroundStyle(.secondary)
+                Text(field(\.folder).wrappedValue.isEmpty ? "Carpeta de la sesión: \(session.folder)" : field(\.folder).wrappedValue)
+                    .font(.caption).lineLimit(2).truncationMode(.middle).textSelection(.enabled)
+                HStack {
+                    Menu("Elegir proyecto") {
+                        if folders.isEmpty { Text("Agrega proyectos en Espacio de trabajo") }
+                        ForEach(folders, id: \.self) { folder in
+                            Button(URL(fileURLWithPath: folder).lastPathComponent) { field(\.folder).wrappedValue = folder }
+                                .help(folder)
+                        }
+                        Divider()
+                        Button("Usar carpeta de la sesión") { field(\.folder).wrappedValue = "" }
+                    }
+                    Button("Otra carpeta…") {
+                        if let folder = chooseFolder(start: field(\.folder).wrappedValue) {
+                            field(\.folder).wrappedValue = folder
+                        }
+                    }
+                }
+            }
+            VStack(alignment: .leading, spacing: 5) {
+                Text("AGENTE O TERMINAL").font(.caption.bold()).foregroundStyle(.secondary)
+                Menu("Elegir agente") {
+                    Button("Terminal libre") { field(\.command).wrappedValue = "" }
+                    ForEach(store.commands.filter { !$0.command.isEmpty }) { item in
+                        Button(item.title.isEmpty ? item.command : item.title) { field(\.command).wrappedValue = item.command }
+                    }
+                }
+                TextField("Comando (vacío = terminal libre)", text: field(\.command))
+                    .font(.system(.body, design: .monospaced))
+            }
+            HStack { Spacer(); Button("Listo") { dismiss() }.keyboardShortcut(.defaultAction) }
+        }
+        .padding(16).frame(width: 330)
+    }
+}
+
+struct PaneEditor: View {
+    @Binding var session: Session
+    let paneID: UUID
+
+    @ObservedObject private var store = Store.shared
+    @State private var editingCommands = false
+
+    private func field(_ key: WritableKeyPath<Pane, String>) -> Binding<String> {
+        Binding(
+            get: { session.layout.panes.first { $0.id == paneID }?[keyPath: key] ?? "" },
+            set: { value in
+                session.layout = session.layout.mapPanes { pane in
+                    var pane = pane
+                    if pane.id == paneID { pane[keyPath: key] = value }
+                    return pane
+                }
+            })
+    }
+
+    var body: some View {
+        Form {
+            Section("Panel seleccionado") {
+                TextField("Nombre", text: field(\.name))
+            }
+            Section("Comando") {
+                TextField("Comando", text: field(\.command), axis: .vertical)
+                    .labelsHidden().font(.system(.body, design: .monospaced))
+                ThemeAwareMenu(title: "Usar un agente…") {
+                    ForEach(store.commands) { item in
+                        Button(item.title.isEmpty ? item.command : item.title) { field(\.command).wrappedValue = item.command }
+                    }
+                    Divider()
+                    Button("Editar comandos…") { editingCommands = true }
+                }
+                Button("Guardar este comando…") {
+                    let command = field(\.command).wrappedValue
+                    store.commands.append(AgentCommand(title: command, command: command))
+                    editingCommands = true
+                }
+                .disabled(store.commands.contains { $0.command == field(\.command).wrappedValue })
+                Button("Aplicar este comando a todos") {
+                    let command = field(\.command).wrappedValue
+                    session.layout = session.layout.mapPanes { var p = $0; p.command = command; return p }
+                }
+            }
+            Section("Carpeta") {
+                TextField("Carpeta", text: field(\.folder), prompt: Text("La de la sesión"))
+                    .labelsHidden()
+                HStack {
+                    RecentFolders { field(\.folder).wrappedValue = $0 }
+                    Button("Elegir…") {
+                        let current = field(\.folder).wrappedValue
+                        if let p = chooseFolder(start: current.isEmpty ? session.folder : current) {
+                            field(\.folder).wrappedValue = p
+                        }
+                    }
+                    Button("Usar la de la sesión") { field(\.folder).wrappedValue = "" }
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .id(paneID)
+        .sheet(isPresented: $editingCommands) { CommandEditor(store: store) }
+    }
+}
+
+struct CommandEditor: View {
+    @ObservedObject var store: Store
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Comandos guardados").font(.title3.bold())
+            HStack {
+                Text("Nombre").frame(width: 200, alignment: .leading)
+                Text("Comando (vacío = terminal libre)")
+            }
+            .font(.caption).foregroundStyle(.secondary)
+
+            ScrollView {
+                VStack(spacing: 8) {
+                    ForEach($store.commands) { $item in
+                        HStack {
+                            TextField("Nombre", text: $item.title).frame(width: 200)
+                            TextField("Comando", text: $item.command).font(.system(.body, design: .monospaced))
+                            Button { move(item.id, by: -1) } label: { Image(systemName: "arrow.up") }
+                                .disabled(item.id == store.commands.first?.id)
+                                .help("Subir")
+                            Button { move(item.id, by: 1) } label: { Image(systemName: "arrow.down") }
+                                .disabled(item.id == store.commands.last?.id)
+                                .help("Bajar")
+                            Button { store.commands.removeAll { $0.id == item.id } } label: { Image(systemName: "trash") }
+                                .help("Eliminar")
+                        }
+                        .textFieldStyle(.roundedBorder)
+                    }
+                }
+            }
+
+            HStack {
+                Button { store.commands.append(AgentCommand(title: "Nuevo comando", command: "")) } label: {
+                    Label("Agregar", systemImage: "plus")
+                }
+                Button("Restaurar predeterminados") { store.commands = AgentCommand.restoringDefaults(store.commands) }
+                Spacer()
+                Button("Listo") { dismiss() }.keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(18)
+        .frame(width: 720, height: 380)
+    }
+
+    private func move(_ id: UUID, by offset: Int) {
+        guard let i = store.commands.firstIndex(where: { $0.id == id }), store.commands.indices.contains(i + offset) else { return }
+        store.commands.swapAt(i, i + offset)
+    }
+}

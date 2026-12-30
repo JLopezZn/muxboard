@@ -1,0 +1,79 @@
+{
+  "name": "muxboard-worktrees",
+  "displayName": "Muxboard Proyectos",
+  "description": "Cambia entre carpetas o worktrees y abre sus agentes con un clic.",
+  "publisher": "local",
+  "version": "2.0.0",
+  "engines": { "vscode": "^1.90.0" },
+  "main": "./extension.js",
+  "activationEvents": ["onStartupFinished"],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "En Modo restringido solo pide confianza; no abre el grid ni ejecuta git.",
+      "restrictedConfigurations": ["muxboard.appPath", "muxboard.commands"]
+    }
+  },
+  "contributes": {
+    "views": {
+      "explorer": [{ "id": "muxboard.worktrees", "name": "Proyectos", "visibility": "visible" }]
+    },
+    "commands": [
+      { "command": "muxboard.addAgent", "title": "Muxboard: Agregar agente", "icon": "$(add)" },
+      { "command": "muxboard.moveAgent", "title": "Mover a otra carpeta", "icon": "$(folder-opened)" },
+      { "command": "muxboard.closeAgent", "title": "Cerrar agente", "icon": "$(close)" },
+      { "command": "muxboard.newGrid", "title": "Muxboard: Nuevo grid", "icon": "$(add)" },
+      { "command": "muxboard.killGrid", "title": "Terminar grid (cierra sus agentes)", "icon": "$(trash)" },
+      { "command": "muxboard.addFolder", "title": "Muxboard: Agregar carpetas", "icon": "$(new-folder)" },
+      { "command": "muxboard.addCurrent", "title": "Muxboard: Agregar las carpetas abiertas", "icon": "$(pin)" },
+      { "command": "muxboard.showGrid", "title": "Muxboard: Mostrar el grid", "icon": "$(terminal)" },
+      { "command": "muxboard.create", "title": "Nuevo worktree de este repositorio" },
+      { "command": "muxboard.refresh", "title": "Muxboard: Actualizar", "icon": "$(refresh)" },
+      { "command": "muxboard.discard", "title": "Quitar de la lista", "icon": "$(close)" },
+      { "command": "muxboard.remove", "title": "Borrar worktree (elimina la carpeta)" }
+    ],
+    "menus": {
+      "view/title": [
+        { "command": "muxboard.showGrid", "when": "view == muxboard.worktrees", "group": "navigation@1" },
+        { "command": "muxboard.refresh", "when": "view == muxboard.worktrees", "group": "navigation@2" },
+        { "command": "muxboard.addCurrent", "when": "view == muxboard.worktrees", "group": "1_folders" }
+      ],
+      "view/item/context": [
+        { "command": "muxboard.newGrid", "when": "view == muxboard.worktrees && viewItem == grids", "group": "inline" },
+        { "command": "muxboard.killGrid", "when": "view == muxboard.worktrees && viewItem == gridRunning", "group": "inline" },
+        { "command": "muxboard.addAgent", "when": "view == muxboard.worktrees && viewItem == agents", "group": "inline" },
+        { "command": "muxboard.moveAgent", "when": "view == muxboard.worktrees && viewItem == agent", "group": "inline@1" },
+        { "command": "muxboard.closeAgent", "when": "view == muxboard.worktrees && viewItem == agent", "group": "inline@2" },
+        { "command": "muxboard.addFolder", "when": "view == muxboard.worktrees && viewItem == folders", "group": "inline" },
+        { "command": "muxboard.addAgent", "when": "view == muxboard.worktrees && viewItem =~ /^(folder|git|linked)$/", "group": "inline@1" },
+        { "command": "muxboard.discard", "when": "view == muxboard.worktrees && viewItem =~ /^(folder|git|linked)$/", "group": "inline@2" },
+        { "command": "muxboard.create", "when": "view == muxboard.worktrees && viewItem =~ /^(git|linked)$/", "group": "2_git@1" },
+        { "command": "muxboard.remove", "when": "view == muxboard.worktrees && viewItem == linked", "group": "2_git@2" }
+      ],
+      "commandPalette": [
+        { "command": "muxboard.moveAgent", "when": "false" },
+        { "command": "muxboard.closeAgent", "when": "false" },
+        { "command": "muxboard.killGrid", "when": "false" },
+        { "command": "muxboard.create", "when": "false" },
+        { "command": "muxboard.discard", "when": "false" },
+        { "command": "muxboard.remove", "when": "false" }
+      ]
+    },
+    "configuration": {
+      "title": "Muxboard",
+      "properties": {
+        "muxboard.commands": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": ["copilot --allow-all", "copilot", "copilot --allow-all --resume", "claude", "codex", ""],
+          "description": "Comandos que se ofrecen al agregar un agente. Vacío = terminal libre."
+        },
+        "muxboard.appPath": {
+          "type": "string",
+          "default": "~/Desktop/Muxboard.app",
+          "description": "Ubicación de la app Muxboard (opcional, para usar sus sesiones guardadas)."
+        }
+      }
+    }
+  }
+}

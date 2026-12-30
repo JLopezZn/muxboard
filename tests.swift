@@ -1,0 +1,865 @@
+import Foundation
+import AppKit
+import SwiftUI
+
+private final class ProjectDragProbe: ProjectDragView {
+    var started = 0
+    override func startProjectDrag(with event: NSEvent) { started += 1 }
+}
+
+private final class AgentControlsProbe: ObservableObject {
+    let selected: LivePaneSelection
+    let terminal = NSView()
+    @Published var confirmation: LivePaneSelection?
+    @Published var notice: String?
+    var removed: LivePaneSelection?
+    var removeError: Error?
+    let router: TmuxDropRouter
+
+    init(selected: LivePaneSelection, router: TmuxDropRouter) {
+        self.selected = selected
+        self.router = router
+    }
+}
+
+private struct TestTerminalView: NSViewRepresentable {
+    let terminal: NSView
+    func makeNSView(context: Context) -> NSView { terminal }
+    func updateNSView(_ view: NSView, context: Context) {}
+}
+
+private struct AgentControlsProbeView: View {
+    @ObservedObject var probe: AgentControlsProbe
+    var body: some View {
+        VStack(spacing: 0) {
+            LiveAgentControls(selected: probe.selected, confirmation: $probe.confirmation, disabled: false,
+                              removing: false, notice: probe.notice,
+                              requestRemoval: { probe.confirmation = probe.selected },
+                              remove: { selection in
+                do {
+                    try probe.router.remove(selection)
+                    probe.removed = selection
+                } catch {
+                    probe.removeError = error
+                    probe.notice = error.localizedDescription
+                }
+            })
+            TestTerminalView(terminal: probe.terminal)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+}
+
+private final class FilePanelProbe: ObservableObject {
+    @Published var collapsed = false
+    let terminal = NSView()
+    var connects = 0
+    var disconnects = 0
+}
+
+private struct FilePanelTerminal: NSViewRepresentable {
+    let probe: FilePanelProbe
+    func makeCoordinator() -> FilePanelProbe { probe }
+    func makeNSView(context: Context) -> NSView {
+        probe.connects += 1
+        return probe.terminal
+    }
+    func updateNSView(_ view: NSView, context: Context) {}
+    static func dismantleNSView(_ view: NSView, coordinator: FilePanelProbe) { coordinator.disconnects += 1 }
+}
+
+private struct FilePanelProbeView: View {
+    @ObservedObject var probe: FilePanelProbe
+    var body: some View {
+        HSplitView {
+            Color.clear.frame(minWidth: 200, idealWidth: 230, maxWidth: 340)
+            WorkspaceFilePanel(collapsed: $probe.collapsed, title: "Proyecto", browsingChanges: false) {
+                Text("Contenido").frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            FilePanelTerminal(probe: probe).frame(minWidth: 330, idealWidth: 550)
+        }
+    }
+}
+
+private final class AppearanceProbe: ObservableObject {
+    @Published var dark = true
+    @Published var selection = "Demo"
+    let terminal = FilePanelProbe()
+    var terminalScheme: ColorScheme?
+}
+
+private struct AppearanceTerminal: NSViewRepresentable {
+    @Environment(\.colorScheme) private var colorScheme
+    let probe: AppearanceProbe
+    func makeCoordinator() -> AppearanceProbe { probe }
+    func makeNSView(context: Context) -> NSView {
+        probe.terminal.connects += 1
+        return probe.terminal.terminal
+    }
+    func updateNSView(_ view: NSView, context: Context) { probe.terminalScheme = colorScheme }
+    static func dismantleNSView(_ view: NSView, coordinator: AppearanceProbe) { coordinator.terminal.disconnects += 1 }
+}
+
+private struct AppearanceProbeView: View {
+    @ObservedObject var probe: AppearanceProbe
+    var body: some View {
+        HStack {
+            Picker("Grid", selection: $probe.selection) {
+                Text("Selecciona un grid").tag("")
+                Text("Demo").tag("Demo")
+            }
+            .labelsHidden()
+            .frame(width: 170)
+            Form {
+                Section("Comando") {
+                    ThemeAwareMenu(title: "Usar un agente…") {
+                        Button("Copilot") {}
+                    }
+                }
+            }
+            .frame(width: 220)
+            AppearanceTerminal(probe: probe)
+        }
+        .modifier(AppAppearance(dark: probe.dark))
+        .tint(.blue)
+    }
+}
+
+@main
+struct Tests {
+    static func shell(_ args: [String]) -> (Int32, String) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        process.arguments = args
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        try! process.run()
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        return (process.terminationStatus, String(decoding: data, as: UTF8.self))
+    }
+
+    static func check(_ condition: Bool, _ message: String) {
+        if !condition {
+            print("FALLÓ: \(message)")
+            exit(1)
+        }
+    }
+
+    static func testAppearance() {
+        let application = NSApplication.shared
+        application.setActivationPolicy(.prohibited)
+        let window = NSWindow(contentRect: NSRect(x: -20000, y: -20000, width: 600, height: 150),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        let probe = AppearanceProbe()
+        let host = NSHostingView(rootView: AppearanceProbeView(probe: probe))
+        window.contentView = host
+        func buttons(_ view: NSView) -> [NSButton] {
+            ((view as? NSButton).map { [$0] } ?? []) + view.subviews.flatMap(buttons)
+        }
+        func verify(_ expected: NSAppearance.Name) {
+            host.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+            let controls = buttons(host)
+            guard let button = controls.first(where: { $0.title == "Demo" }),
+                  let agentMenu = controls.first(where: { $0.title == "Usar un agente…" }) else {
+                check(false, "existen el selector de sesiones y el menú de agentes: \(controls.map(\.title))")
+                return
+            }
+            for control in [button, agentMenu] {
+                check(control.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == expected,
+                      "la apariencia de \(control.title) corresponde al tema \(expected.rawValue): \(control.effectiveAppearance.name.rawValue)")
+                let attributedTitle = (control.cell as? NSButtonCell)?.attributedTitle
+                let titleColor = attributedTitle?.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor
+                var brightness: CGFloat?
+                control.effectiveAppearance.performAsCurrentDrawingAppearance {
+                    brightness = titleColor?.usingColorSpace(.sRGB)?.redComponent
+                }
+                check(brightness.map { expected == .aqua ? $0 < 0.5 : $0 > 0.5 } == true,
+                      "el texto de \(control.title) tiene contraste en \(expected.rawValue): \(String(describing: brightness))")
+            }
+            check(button.title == "Demo" && probe.selection == "Demo" &&
+                  probe.terminal.connects == 1 && probe.terminal.disconnects == 0 &&
+                  probe.terminalScheme == (expected == .aqua ? .light : .dark),
+                  "cambiar el tema conserva la sesión seleccionada y la terminal")
+        }
+        verify(.darkAqua)
+        probe.dark = false
+        verify(.aqua)
+        probe.dark = true
+        verify(.darkAqua)
+        window.close()
+    }
+
+    static func testFilePanel() {
+        let application = NSApplication.shared
+        application.setActivationPolicy(.prohibited)
+        let window = NSWindow(contentRect: NSRect(x: -20000, y: -20000, width: 1240, height: 760),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        let probe = FilePanelProbe()
+        let host = NSHostingView(rootView: FilePanelProbeView(probe: probe))
+        window.contentView = host
+        func update() {
+            host.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+            host.layoutSubtreeIfNeeded()
+        }
+        func buttons(_ view: NSView) -> [NSButton] {
+            ((view as? NSButton).map { [$0] } ?? []) + view.subviews.flatMap(buttons)
+        }
+        update()
+        check(!window.isVisible && buttons(host).count == 1 && probe.connects == 1,
+              "muestra el visor con un control en una ventana aislada: visible=\(window.isVisible), botones=\(buttons(host).count), conexiones=\(probe.connects)")
+        let originalWidth = probe.terminal.bounds.width
+        buttons(host)[0].performClick(nil)
+        update()
+        let collapsedWidth = probe.terminal.bounds.width
+        check(probe.collapsed && collapsedWidth > originalWidth + 100 &&
+              probe.connects == 1 && probe.disconnects == 0,
+              "contraer el visor amplía el grid sin desconectar la terminal: \(originalWidth) → \(collapsedWidth)")
+        check(buttons(host).count == 1, "deja accesible el botón para volver a abrir")
+        let button = buttons(host)[0]
+        let buttonFrame = button.convert(button.bounds, to: host)
+        let terminalFrame = probe.terminal.convert(probe.terminal.bounds, to: host)
+        check(buttonFrame.minX >= terminalFrame.minX - 52 && buttonFrame.maxX <= terminalFrame.minX,
+              "el botón queda completo dentro de la barra plegada: botón=\(buttonFrame), terminal=\(terminalFrame)")
+        buttons(host)[0].performClick(nil)
+        update()
+        check(!probe.collapsed && probe.terminal.bounds.width < collapsedWidth - 100 &&
+              probe.connects == 1 && probe.disconnects == 0,
+              "reabrir restaura el visor sin reiniciar la terminal")
+        window.close()
+    }
+
+    static func testIdleIndicators(root: URL, socket: String) throws {
+        let tmux = ["tmux", "-L", socket + "-idle", "-f", "/dev/null"]
+        let outer = ["tmux", "-L", socket + "-idle-outer", "-f", "/dev/null"]
+        defer {
+            _ = shell(outer + ["kill-server"])
+            _ = shell(tmux + ["kill-server"])
+        }
+        let quiet = Pane(name: "Quiet", command: "printf start; sleep 55")
+        let returns = Pane(name: "Returns", command: "printf start; sleep 38; printf resumed; sleep 20")
+        let session = Session(name: "idle-test", layout: Node.grid([1, 1], reusing: [quiet, returns]))
+        let script = root.appendingPathComponent("idle.sh")
+        try TmuxScript.build(session, tmux: tmux, attach: false).write(to: script, atomically: true, encoding: .utf8)
+        check(shell(["bash", script.path]).0 == 0, "crea grid aislado para actividad")
+        let target = "=idle-test:"
+        let timestamp = shell(tmux + ["display-message", "-p", "-t", target, "#{pane_last_output_time}"])
+            .1.trimmingCharacters(in: .newlines)
+        guard Int64(timestamp) != nil else {
+            print("SKIP: tmux no proporciona pane_last_output_time")
+            return
+        }
+        for seconds in [3, 9, 10, 29, 30, 31, 100] {
+            let format = TmuxScript.paneBorderFormat.replacingOccurrences(of: "#{t/d:pane_last_output_time}",
+                                                                         with: String(seconds))
+            let rendered = shell(tmux + ["display-message", "-p", "-t", target, "-F", format]).1
+            check(rendered.contains("◦") == (seconds >= 30), "umbral numérico para \(seconds) segundos")
+        }
+
+        _ = shell(tmux + ["set-option", "-w", "-t", target, "pane-border-format", "custom title"])
+        _ = shell(tmux + ["set-option", "-t", target, "status-interval", "7"])
+        let router = TmuxDropRouter(tmux: tmux)
+        try router.enableIdleIndicator(session: session.tmuxName)
+        check(shell(tmux + ["show-options", "-w", "-v", "-t", target, "pane-border-format"]).1
+            .trimmingCharacters(in: .newlines) == "custom title" &&
+              shell(tmux + ["show-options", "-v", "-t", target, "status-interval"]).1
+            .trimmingCharacters(in: .newlines) == "7",
+              "no modifica un grid con un formato de usuario")
+        _ = shell(tmux + ["set-option", "-w", "-t", target, "pane-border-format", TmuxScript.legacyPaneBorderFormat])
+        try router.enableIdleIndicator(session: session.tmuxName)
+        check(shell(tmux + ["show-options", "-w", "-v", "-t", target, "pane-border-format"]).1
+            .trimmingCharacters(in: .newlines) == TmuxScript.paneBorderFormat &&
+              shell(tmux + ["show-options", "-v", "-t", target, "status-interval"]).1
+            .trimmingCharacters(in: .newlines) == "1",
+              "activa el indicador en una sesión existente de Muxboard")
+
+        let attach = "env -u TMUX " + (tmux + ["-u", "attach-session", "-t", target])
+            .map(TmuxScript.quote).joined(separator: " ")
+        check(shell(outer + ["new-session", "-d", "-x", "100", "-y", "24", attach]).0 == 0,
+              "conecta el grid aislado para comprobar sus títulos")
+        func screen() -> String { shell(outer + ["capture-pane", "-p", "-t", "0"]).1 }
+        let attachDeadline = Date().addingTimeInterval(5)
+        while Date() < attachDeadline && !screen().contains("Returns") { Thread.sleep(forTimeInterval: 0.1) }
+        let initial = screen()
+        check(initial.contains("Quiet") && initial.contains("Returns") &&
+              !initial.contains("Quiet ◦") && !initial.contains("Returns ◦"),
+              "los paneles nuevos no aparecen inactivos antes de 30 segundos")
+        let idleDeadline = Date().addingTimeInterval(38)
+        var silent = ""
+        while Date() < idleDeadline {
+            silent = screen()
+            if silent.contains("Quiet ◦") && silent.contains("Returns ◦") { break }
+            Thread.sleep(forTimeInterval: 0.5)
+        }
+        check(silent.contains("Quiet ◦") && silent.contains("Returns ◦"),
+              "marca ambos paneles tras 30 segundos sin salida")
+        let ages = shell(tmux + ["list-panes", "-t", target, "-F", "#{t/d:pane_last_output_time}"])
+            .1.split(separator: "\n").compactMap { Int($0) }
+        check(ages.count == 2 && ages.allSatisfy { $0 >= 30 },
+              "nunca marca los paneles antes de 30 segundos: \(ages)")
+        let resumeDeadline = Date().addingTimeInterval(12)
+        var resumed = ""
+        while Date() < resumeDeadline {
+            resumed = screen()
+            if resumed.contains("resumed") && !resumed.contains("Returns ◦") { break }
+            Thread.sleep(forTimeInterval: 0.3)
+        }
+        check(resumed.contains("resumed") && !resumed.contains("Returns ◦") && resumed.contains("Quiet ◦"),
+              "nueva salida quita solo el indicador del panel correspondiente:\n\(resumed)\n" +
+              shell(tmux + ["list-panes", "-t", target, "-F", "#{@agent}|#{pane_current_command}|#{t/d:pane_last_output_time}"]).1)
+    }
+
+    static func main() throws {
+        if CommandLine.arguments.dropFirst().first == "--appearance" {
+            testAppearance()
+            print("OK")
+            return
+        }
+        if CommandLine.arguments.dropFirst().first == "--file-panel" {
+            testFilePanel()
+            print("OK")
+            return
+        }
+        let typescript = "const mensaje = \"😀 // texto\"; // comentario\nlet total = 42"
+        let tokens = SyntaxHighlight.tokens(in: typescript, language: .slash)
+        func fragments(_ tokens: [SyntaxHighlight.Token], in text: String, kind: SyntaxHighlight.Kind) -> [String] {
+            tokens.filter { $0.kind == kind }.map { (text as NSString).substring(with: $0.range) }
+        }
+        check(fragments(tokens, in: typescript, kind: .keyword) == ["const", "let"],
+              "resalta palabras reservadas")
+        check(fragments(tokens, in: typescript, kind: .string) == ["\"😀 // texto\""] &&
+              fragments(tokens, in: typescript, kind: .comment) == ["// comentario"] &&
+              fragments(tokens, in: typescript, kind: .number) == ["42"],
+              "distingue cadenas, comentarios y números incluso con Unicode")
+        let ignore = "# comentario\nnode_modules/\n!.env.example\n"
+        let ignoreTokens = SyntaxHighlight.tokens(in: ignore, language: .ignore)
+        check(fragments(ignoreTokens, in: ignore, kind: .comment) == ["# comentario"] &&
+              fragments(ignoreTokens, in: ignore, kind: .path) == ["node_modules/"] &&
+              fragments(ignoreTokens, in: ignore, kind: .directive) == ["!.env.example"],
+              "resalta comentarios y reglas de gitignore")
+        check(SyntaxHighlight.Language.detect(URL(fileURLWithPath: "/tmp/example.ts")) == .slash &&
+              SyntaxHighlight.Language.detect(URL(fileURLWithPath: "/tmp/.gitignore")) == .ignore &&
+              SyntaxHighlight.Language.detect(URL(fileURLWithPath: "/tmp/data.txt")) == .plain,
+              "detecta el formato por el nombre del archivo")
+        check(SyntaxHighlight.tokens(in: String(repeating: "a", count: 160_001), language: .slash).isEmpty,
+              "omite el resaltado en archivos grandes")
+        var darkKeyword: NSColor?
+        var lightKeyword: NSColor?
+        NSAppearance(named: .darkAqua)!.performAsCurrentDrawingAppearance {
+            darkKeyword = SyntaxHighlight.SyntaxPalette.color(for: .keyword).usingColorSpace(.deviceRGB)
+        }
+        NSAppearance(named: .aqua)!.performAsCurrentDrawingAppearance {
+            lightKeyword = SyntaxHighlight.SyntaxPalette.color(for: .keyword).usingColorSpace(.deviceRGB)
+        }
+        check(darkKeyword != nil && lightKeyword != nil && darkKeyword != lightKeyword,
+              "los colores se adaptan a los temas oscuro y claro")
+
+        let projectView = ProjectDragProbe(frame: NSRect(x: 0, y: 0, width: 150, height: 30))
+        var selections = 0
+        projectView.selectProject = { selections += 1 }
+        func mouse(_ type: NSEvent.EventType, _ x: CGFloat, _ y: CGFloat) -> NSEvent {
+            NSEvent.mouseEvent(with: type, location: NSPoint(x: x, y: y), modifierFlags: [],
+                               timestamp: 0, windowNumber: 0, context: nil,
+                               eventNumber: 1, clickCount: 1, pressure: 1)!
+        }
+        projectView.mouseDown(with: mouse(.leftMouseDown, 10, 10))
+        projectView.mouseUp(with: mouse(.leftMouseUp, 10, 10))
+        check(selections == 1 && projectView.started == 0, "hacer clic selecciona el proyecto sin arrastrarlo")
+        projectView.mouseDown(with: mouse(.leftMouseDown, 10, 10))
+        projectView.mouseDragged(with: mouse(.leftMouseDragged, 11, 10))
+        check(projectView.started == 0, "un movimiento pequeño no inicia un arrastre")
+        projectView.mouseDragged(with: mouse(.leftMouseDragged, 20, 10))
+        projectView.mouseUp(with: mouse(.leftMouseUp, 20, 10))
+        check(projectView.started == 1 && selections == 1, "arrastrar el proyecto inicia el drag sin seleccionar")
+        projectView.mouseDown(with: mouse(.leftMouseDown, 10, 10))
+        projectView.mouseDragged(with: mouse(.leftMouseDragged, 22, 10))
+        projectView.mouseUp(with: mouse(.leftMouseUp, 22, 10))
+        check(projectView.started == 2 && selections == 1, "el mismo proyecto permite arrastres consecutivos")
+
+        // Operaciones del grid
+        let grid = Node.grid([2, 2], reusing: [])
+        check(grid.panes.count == 4, "2x2 tiene 4 paneles")
+        let first = grid.panes[0]
+        let quick = Session.quick(name: "Nueva")
+        check(quick.layout.panes.count == 4 && quick.layout.panes.allSatisfy { $0.command.isEmpty },
+              "el constructor nuevo inicia con terminales libres")
+        let quickPanes = quick.layout.panes
+        let assigned = quick.layout.configuringAgent(quickPanes[1].id, name: "Revisor", command: "copilot",
+                                                       folder: "/tmp/proyecto con espacios")
+        check(assigned.panes[1].folder == "/tmp/proyecto con espacios" &&
+              assigned.panes[1].name == "Revisor" && assigned.panes[1].command == "copilot" &&
+              assigned.panes[0] == quickPanes[0],
+              "configurar el agente y proyecto afecta solo al panel elegido")
+        check(quick.layout.configuringAgent(UUID(), name: "Otro", command: "", folder: "/tmp") == quick.layout,
+              "no modifica paneles si el destino ya no existe")
+        var savedQuick = quick
+        savedQuick.layout = assigned
+        let decodedQuick = try JSONDecoder().decode(Session.self, from: JSONEncoder().encode(savedQuick))
+        check(decodedQuick == savedQuick, "la sesión visual conserva su configuración al guardarse")
+        let split = grid.splitting(first.id, sideBySide: true, adding: Pane())
+        check(split.panes.count == 5, "dividir agrega un panel")
+        check(split.removing(split.panes[1].id) == grid, "quitar el panel nuevo restaura el grid")
+        check(Node.grid([1], reusing: grid.panes).panes == [first], "las plantillas conservan paneles")
+        var savedForRemoval = quick
+        savedForRemoval.layout = split
+        var unsavedDraft = savedForRemoval
+        unsavedDraft.name = "Nombre sin guardar"
+        let removedID = split.panes[1].id
+        let updates = LiveRemoval.updating(saved: savedForRemoval, draft: unsavedDraft, paneID: removedID)
+        check(updates?.0.layout == grid && updates?.1.layout == grid &&
+              updates?.1.name == "Nombre sin guardar" && updates?.0.name == quick.name,
+              "sincroniza el panel sin guardar cambios ajenos del borrador")
+        unsavedDraft.layout = grid
+        check(LiveRemoval.updating(saved: savedForRemoval, draft: unsavedDraft, paneID: removedID)?.1 == unsavedDraft,
+              "conserva un borrador donde ya se quitó el panel")
+        unsavedDraft.layout = .pane(split.panes[1])
+        check(LiveRemoval.updating(saved: savedForRemoval, draft: unsavedDraft, paneID: removedID) == nil &&
+              LiveRemoval.updating(saved: savedForRemoval, draft: savedForRemoval, paneID: nil) == nil &&
+              LiveRemoval.updating(saved: savedForRemoval, draft: savedForRemoval, paneID: UUID()) == nil,
+              "no adivina identidades ni destruye el último panel de un borrador")
+
+        // Carpetas recientes
+        let used = Folders.adding(["/usr", "/tmp", "/no/existe", "", "~"], to: ["/var", "/tmp"])
+        check(used == ["/usr", "/tmp", "/var"], "recientes sin duplicados ni inválidas: \(used)")
+
+        // Sesión real en un servidor tmux aislado
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("muxboard-\(UUID().uuidString)")
+        let odd = root.appendingPathComponent("con espacio's #1")
+        try FileManager.default.createDirectory(at: odd, withIntermediateDirectories: true)
+        let socket = "muxboard-test-\(ProcessInfo.processInfo.processIdentifier)"
+        let tmux = ["tmux", "-L", socket, "-f", "/dev/null"]
+        defer {
+            _ = shell(tmux + ["kill-server"])
+            try? FileManager.default.removeItem(at: root)
+        }
+
+        let codeApp = root.appendingPathComponent("Visual Studio Code.app")
+        let code = codeApp.appendingPathComponent("Contents/Resources/app/bin/code")
+        try FileManager.default.createDirectory(at: code.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"${0}.args\"\n".write(to: code, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: code.path)
+        let codeProcess = try WorkspaceFiles.launchVSCode(folder: odd.path, application: codeApp)
+        codeProcess.waitUntilExit()
+        let codeArgs = try String(contentsOfFile: code.path + ".args", encoding: .utf8)
+        check(codeProcess.terminationStatus == 0 && codeArgs == "--new-window\n\(odd.path)\n",
+              "abre la carpeta exacta en una ventana nueva de VS Code")
+        check((try? WorkspaceFiles.launchVSCode(folder: odd.path, application: root)) == nil,
+              "informa cuando falta el ejecutable de VS Code")
+
+        let repo = root.appendingPathComponent("proyecto")
+        try FileManager.default.createDirectory(at: repo, withIntermediateDirectories: true)
+        check(WorkspaceFiles.projectPath(repo) == repo.path, "acepta carpetas locales para los paneles")
+        check(WorkspaceFiles.projectPath(URL(string: "https://example.invalid/project")!) == nil,
+              "rechaza proyectos remotos")
+        projectView.projectURL = repo
+        let draggedURL = projectView.makeDraggingItem().item as? NSURL
+        check(draggedURL?.path == repo.path, "el arrastre nativo contiene la carpeta del proyecto")
+        let provider = NSItemProvider(object: draggedURL!)
+        check(provider.canLoadObject(ofClass: NSURL.self), "el proyecto puede arrastrarse como URL de archivo")
+        let loaded = DispatchSemaphore(value: 0)
+        var droppedURL: URL?
+        provider.loadObject(ofClass: NSURL.self) { value, _ in
+            droppedURL = (value as? NSURL).map { $0 as URL }
+            loaded.signal()
+        }
+        check(loaded.wait(timeout: .now() + 5) == .success && droppedURL?.path == repo.path,
+              "el drop conserva la carpeta del proyecto")
+        var quickLaunch = Session.quick(name: "grid-visual")
+        let projectPane = quickLaunch.layout.panes[1]
+        let secondPane = quickLaunch.layout.panes[2]
+        let agentOutput = root.appendingPathComponent("agent-cwd")
+        let secondOutput = root.appendingPathComponent("second-agent-cwd")
+        quickLaunch.layout = quickLaunch.layout.configuringAgent(projectPane.id, name: "Revisor",
+            command: "pwd > \(TmuxScript.quote(agentOutput.path))", folder: repo.path)
+        quickLaunch.layout = quickLaunch.layout.configuringAgent(secondPane.id, name: "Segundo",
+            command: "pwd > \(TmuxScript.quote(secondOutput.path))", folder: odd.path)
+        let quickScript = root.appendingPathComponent("quick.sh")
+        try TmuxScript.build(quickLaunch, tmux: tmux, attach: false).write(to: quickScript, atomically: true, encoding: .utf8)
+        check(shell(["bash", quickScript.path]).0 == 0, "abre la sesión creada en el constructor")
+        let quickList = shell(tmux + ["list-panes", "-t", "=grid-visual:", "-F", "#{@pane_id}|#{pane_current_path}"]).1
+        let quickRows = quickList.split(separator: "\n").map { $0.split(separator: "|").map(String.init) }
+        let quickPath = quickRows.first { $0.first == projectPane.id.uuidString }?.last
+        check(quickRows.count == 4 && quickPath.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path } == repo.resolvingSymlinksInPath().path,
+              "inicia cuatro terminales y asigna la carpeta al panel correcto")
+        let agentDeadline = Date().addingTimeInterval(10)
+        while Date() < agentDeadline &&
+              (!FileManager.default.fileExists(atPath: agentOutput.path) ||
+               !FileManager.default.fileExists(atPath: secondOutput.path)) {
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+        let agentCWD = (try? String(contentsOf: agentOutput, encoding: .utf8))?.trimmingCharacters(in: .newlines)
+        check(agentCWD.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path } == repo.resolvingSymlinksInPath().path,
+              "ejecuta el comando elegido dentro del proyecto asignado")
+        let secondCWD = (try? String(contentsOf: secondOutput, encoding: .utf8))?.trimmingCharacters(in: .newlines)
+        check(secondCWD.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path } == odd.resolvingSymlinksInPath().path,
+              "inicia un segundo agente en otro panel y en su propia carpeta")
+        _ = shell(tmux + ["kill-session", "-t", "=grid-visual"])
+        _ = try WorkspaceFiles.git(repo.path, ["init", "-q"])
+        _ = try WorkspaceFiles.git(repo.path, ["config", "user.name", "Test"])
+        _ = try WorkspaceFiles.git(repo.path, ["config", "user.email", "test@example.invalid"])
+        let tracked = repo.appendingPathComponent("con espacio.txt")
+        try "original\n".write(to: tracked, atomically: true, encoding: .utf8)
+        check(WorkspaceFiles.projectPath(tracked) == nil, "rechaza archivos como carpeta de proyecto")
+        _ = try WorkspaceFiles.git(repo.path, ["add", "--", tracked.lastPathComponent])
+        _ = try WorkspaceFiles.git(repo.path, ["commit", "-qm", "inicial"])
+        try "preparado\n".write(to: tracked, atomically: true, encoding: .utf8)
+        _ = try WorkspaceFiles.git(repo.path, ["add", "--", tracked.lastPathComponent])
+        try "preparado\nsin preparar\n".write(to: tracked, atomically: true, encoding: .utf8)
+        let untracked = repo.appendingPathComponent("nuevo\narchivo.txt")
+        try "nuevo contenido\n".write(to: untracked, atomically: true, encoding: .utf8)
+        let (gitRoot, changes) = try WorkspaceFiles.changes(in: repo.path)
+        let changed = changes.first { $0.path == tracked.lastPathComponent }
+        check(changed?.status == "MM", "detecta cambios preparados y sin preparar")
+        let diff = try WorkspaceFiles.diff(root: gitRoot, change: changed!)
+        check(diff.contains("Preparados") && diff.contains("+preparado") &&
+              diff.contains("Sin preparar") && diff.contains("+sin preparar"), "muestra ambos diffs")
+        let newFile = changes.first { $0.path == untracked.lastPathComponent }
+        check(newFile?.status == "??", "detecta archivos nuevos con saltos de línea")
+        let newText = try WorkspaceFiles.diff(root: gitRoot, change: newFile!)
+        check(newText.contains("nuevo contenido"), "muestra archivos nuevos")
+        let oldFile = repo.appendingPathComponent("viejo.txt")
+        try "renombrar\n".write(to: oldFile, atomically: true, encoding: .utf8)
+        _ = try WorkspaceFiles.git(repo.path, ["add", "--", oldFile.lastPathComponent])
+        _ = try WorkspaceFiles.git(repo.path, ["commit", "-qm", "archivo para renombrar", "--", oldFile.lastPathComponent])
+        _ = try WorkspaceFiles.git(repo.path, ["mv", "viejo.txt", "nuevo nombre.txt"])
+        let renamed = try WorkspaceFiles.changes(in: repo.path).1.first { $0.path == "nuevo nombre.txt" }
+        check(renamed?.originalPath == "viejo.txt", "conserva el origen de un archivo renombrado")
+        let renamedDiff = try WorkspaceFiles.diff(root: gitRoot, change: renamed!)
+        check(renamedDiff.contains("rename from viejo.txt") && renamedDiff.contains("rename to nuevo nombre.txt"),
+              "muestra el cambio de nombre")
+        let binary = repo.appendingPathComponent("binary")
+        try Data([0, 1, 2]).write(to: binary)
+        check((try? WorkspaceFiles.text(binary)) == nil, "rechaza archivos binarios")
+        try Data(repeating: 65, count: WorkspaceFiles.maxBytes + 1).write(to: binary)
+        check((try? WorkspaceFiles.text(binary)) == nil, "limita archivos grandes")
+        let nested = repo.appendingPathComponent("carpeta")
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+        try "demo".write(to: nested.appendingPathComponent("Mi-Archivo.txt"), atomically: true, encoding: .utf8)
+        let found = WorkspaceFiles.findFiles(in: repo, matching: "archivo")
+        check(found.contains { $0.lastPathComponent == "Mi-Archivo.txt" } &&
+              found.contains { $0.lastPathComponent == untracked.lastPathComponent }, "busca nombres en subcarpetas sin distinguir mayúsculas")
+        check(WorkspaceFiles.findFiles(in: repo, matching: "config").isEmpty, "no busca dentro de .git")
+        check(WorkspaceFiles.findFiles(in: repo, matching: "archivo", limit: 1).count == 1, "limita resultados")
+        check(WorkspaceFiles.findFiles(in: repo, matching: "archivo", isCancelled: { true }).isEmpty, "cancela la búsqueda")
+
+        let left = GridPane(id: "%1", left: 0, top: 1, width: 39, height: 20, inMode: false)
+        let right = GridPane(id: "%2", left: 40, top: 1, width: 40, height: 20, inMode: false)
+        func hit(_ x: Int, _ y: Int) -> GridPane? {
+            GridDrop.pane(atColumn: x, row: y, clientWidth: 80, clientHeight: 23,
+                          offsetX: 0, offsetY: 0, statusLines: 1, statusAtTop: false,
+                          borderStatus: "top", panes: [left, right])
+        }
+        check(hit(10, 5) == left && hit(55, 5) == right, "ubica el agente bajo el puntero")
+        check(hit(55, 0) == right && hit(39, 5) == nil && hit(20, 22) == nil,
+              "detecta encabezados y rechaza separadores y barra de estado")
+        check(GridDrop.pane(atColumn: 45, row: 1, clientWidth: 80, clientHeight: 23,
+                            offsetX: 0, offsetY: 0, statusLines: 1, statusAtTop: true,
+                            borderStatus: "top", panes: [left, right]) == right,
+              "detecta encabezados con la barra de estado arriba")
+        check(GridDrop.pane(atColumn: 5, row: 5, clientWidth: 80, clientHeight: 23,
+                            offsetX: 40, offsetY: 0, statusLines: 1, statusAtTop: false,
+                            borderStatus: "top", panes: [left, right]) == right,
+              "respeta el desplazamiento del cliente tmux")
+        check(try GridDrop.paths([odd]) == odd.path, "conserva espacios, apóstrofes y caracteres especiales")
+        check((try? GridDrop.paths([untracked])) == nil, "rechaza rutas con saltos de línea")
+
+        var session = Session(name: "mi sesion.v1", folder: root.path, layout: Node.grid([1, 2], reusing: []))
+        var index = 0
+        session.layout = session.layout.mapPanes { pane in
+            var p = pane
+            index += 1
+            p.name = "agente \(index)"
+            p.command = "pwd > '\(root.path)/out\(index)'; echo 'x';"
+            if index == 3 { p.folder = odd.path }
+            return p
+        }
+        if case .split(let s) = session.layout { session.layout = session.layout.settingRatio(s.id, 0.7) }
+        check(session.tmuxName == "mi-sesion-v1", "nombre saneado")
+
+        let script = root.appendingPathComponent("run.sh")
+        try TmuxScript.build(session, tmux: tmux, attach: false).write(to: script, atomically: true, encoding: .utf8)
+        check(shell(["bash", script.path]).0 == 0, "el script corre sin errores")
+        check(shell(["bash", script.path]).0 != 0, "crear una sesión existente falla")
+        check(shell(tmux + ["has-session", "-t", "=mi-sesion-v1"]).0 == 0,
+              "un conflicto de nombre no destruye la sesión existente")
+
+        let list = shell(tmux + ["list-panes", "-t", "=mi-sesion-v1:", "-F", "#{@agent}|#{pane_left}|#{pane_top}|#{pane_width}"]).1
+        let rows = Dictionary(uniqueKeysWithValues: list.split(separator: "\n").map { line -> (String, [Int]) in
+            let parts = line.split(separator: "|")
+            return (String(parts[0]), parts.dropFirst().map { Int($0)! })
+        })
+        check(rows.count == 3, "3 paneles: \(list)")
+        check(rows["agente 1"]![0] == 0 && rows["agente 2"]![0] > 0, "agente 1 a la izquierda")
+        check(rows["agente 2"]![1] < rows["agente 3"]![1], "agente 2 arriba de agente 3")
+        check(rows["agente 1"]![2] > rows["agente 2"]![2] * 2, "respeta la proporción 70/30: \(list)")
+
+        let outputs = (1...3).map { root.appendingPathComponent("out\($0)") }
+        let deadline = Date().addingTimeInterval(20)
+        while Date() < deadline, !outputs.allSatisfy({ (try? String(contentsOf: $0, encoding: .utf8))?.isEmpty == false }) {
+            Thread.sleep(forTimeInterval: 0.2)
+        }
+        let folders = outputs.map { ((try? String(contentsOf: $0, encoding: .utf8)) ?? "").trimmingCharacters(in: .newlines) }
+        check(folders[0].hasSuffix(root.lastPathComponent) && folders[1] == folders[0], "carpeta de la sesión: \(folders)")
+        check(folders[2].hasSuffix("con espacio's #1"), "carpeta propia del agente: \(folders)")
+
+        // Camino del botón "Abrir": otro tmux hace de terminal real.
+        _ = shell(tmux + ["kill-session", "-t", "=mi-sesion-v1"])
+        try TmuxScript.build(session, tmux: tmux).write(to: script, atomically: true, encoding: .utf8)
+        let outer = ["tmux", "-L", socket + "-outer", "-f", "/dev/null"]
+        defer { _ = shell(outer + ["kill-server"]) }
+        _ = shell(outer + ["new-session", "-d", "-x", "180", "-y", "48", "env -u TMUX bash \(TmuxScript.quote(script.path))"])
+        var clients = ""
+        let limit = Date().addingTimeInterval(10)
+        while Date() < limit, clients.isEmpty {
+            Thread.sleep(forTimeInterval: 0.2)
+            clients = shell(tmux + ["list-clients", "-F", "#{client_width}x#{client_height}"]).1
+        }
+        check(clients.hasPrefix("180x48"), "se conecta con el tamaño de la terminal: \(clients)")
+        check(shell(tmux + ["list-panes", "-t", "=mi-sesion-v1:"]).1.split(separator: "\n").count == 3, "crea los 3 paneles")
+        let clientPID = Int32(shell(tmux + ["list-clients", "-F", "#{client_pid}"]).1.trimmingCharacters(in: .whitespacesAndNewlines))!
+        let paneRows = shell(tmux + ["list-panes", "-t", "=mi-sesion-v1:", "-F",
+                                     "#{pane_id}|#{@agent}|#{pane_left}|#{pane_top}"]).1.split(separator: "\n")
+        let target = paneRows.map { $0.split(separator: "|").map(String.init) }.first { $0[1] == "agente 2" }!
+        let untouched = paneRows.map { $0.split(separator: "|").map(String.init) }.first { $0[1] == "agente 1" }!
+        try TmuxDropRouter(tmux: tmux).paste([odd], clientPID: clientPID, session: session.tmuxName,
+                                             column: Int(target[2])! + 1, row: Int(target[3])! + 1, cols: 180, rows: 48)
+        Thread.sleep(forTimeInterval: 0.3)
+        let pasted = shell(tmux + ["capture-pane", "-p", "-t", target[0]]).1
+        check(pasted.replacingOccurrences(of: "\n", with: "").contains(odd.path),
+              "pega la ruta en el agente seleccionado sin Enter: \(pasted)")
+        check(!shell(tmux + ["capture-pane", "-p", "-t", untouched[0]]).1.contains(odd.path),
+              "no pega en otro agente")
+        check(shell(tmux + ["display-message", "-p", "-t", "=mi-sesion-v1:", "#{pane_id}"]).1.trimmingCharacters(in: .newlines) == target[0],
+              "enfoca el agente que recibió la ruta")
+        _ = shell(tmux + ["send-keys", "-t", target[0], "C-u"])
+        _ = shell(tmux + ["resize-pane", "-Z", "-t", target[0]])
+        try TmuxDropRouter(tmux: tmux).paste([odd], clientPID: clientPID, session: session.tmuxName,
+                                             column: 10, row: 3, cols: 180, rows: 48)
+        Thread.sleep(forTimeInterval: 0.3)
+        check(shell(tmux + ["capture-pane", "-p", "-t", target[0]]).1.replacingOccurrences(of: "\n", with: "").contains(odd.path),
+              "pega en el panel ampliado")
+        _ = shell(tmux + ["send-keys", "-t", target[0], "C-u"])
+        _ = shell(tmux + ["resize-pane", "-Z", "-t", target[0]])
+        _ = shell(tmux + ["copy-mode", "-t", target[0]])
+        check((try? TmuxDropRouter(tmux: tmux).paste([odd], clientPID: clientPID, session: session.tmuxName,
+                                                      column: Int(target[2])! + 1, row: Int(target[3])! + 1,
+                                                      cols: 180, rows: 48)) == nil,
+              "no pega cuando el panel está en modo copia")
+        _ = shell(tmux + ["send-keys", "-t", target[0], "-X", "cancel"])
+
+        // En un Terminal.app sin color de 24 bits, tmux debe convertir a 256.
+        _ = shell(outer + ["kill-server"])
+        _ = shell(outer + ["new-session", "-d", "-x", "180", "-y", "48",
+                           "env -u TMUX TERM_PROGRAM=Apple_Terminal TERM_PROGRAM_VERSION=455.1 bash \(TmuxScript.quote(script.path))"])
+        var term = ""
+        let termLimit = Date().addingTimeInterval(10)
+        while Date() < termLimit, !term.hasPrefix("nsterm") {
+            Thread.sleep(forTimeInterval: 0.2)
+            term = shell(tmux + ["list-clients", "-F", "#{client_termname}"]).1
+        }
+        check(term.hasPrefix("nsterm-256color"), "conecta como nsterm: \(term)")
+        check(shell(tmux + ["show-options", "-s", "terminal-overrides"]).1.contains("setrgbf@"), "quita el color de 24 bits")
+
+        // Agregar un panel en vivo conserva los procesos existentes, incluso sin @pane_id.
+        func state() -> [String: (pid: String, left: Int, top: Int)] {
+            let text = shell(tmux + ["list-panes", "-t", "=mi-sesion-v1:", "-F", "#{@agent}|#{pane_pid}|#{pane_left}|#{pane_top}"]).1
+            return Dictionary(uniqueKeysWithValues: text.split(separator: "\n").map {
+                let f = $0.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
+                return (f[0], (f[1], Int(f[2])!, Int(f[3])!))
+            })
+        }
+        let before = state()
+        for id in shell(tmux + ["list-panes", "-t", "=mi-sesion-v1:", "-F", "#{pane_id}"]).1.split(separator: "\n") {
+            _ = shell(tmux + ["set-option", "-p", "-u", "-t", String(id), "@pane_id"])
+        }
+        var bigger = session
+        let added = Pane(name: "nuevo", command: "pwd > '\(root.path)/new'")
+        bigger.layout = session.layout.splitting(session.layout.panes[0].id, sideBySide: false, adding: added)
+        let live = LiveSession(tmux: tmux)
+        check(try live.apply(bigger) == 1, "agrega solo el panel nuevo")
+        var after = state()
+        check(after.count == 4 && before.allSatisfy { after[$0.key]?.pid == $0.value.pid }, "no reinicia paneles: \(after)")
+        check(after["nuevo"]!.left == 0 && after["nuevo"]!.top > after["agente 1"]!.top, "queda debajo del agente 1: \(after)")
+        check(after["agente 2"]!.left > 0 && after["agente 3"]!.top > after["agente 2"]!.top, "conserva el resto: \(after)")
+        check(try live.apply(bigger) == 0, "aplicar dos veces no duplica")
+
+        _ = shell(tmux + ["split-window", "-d", "-t", "=mi-sesion-v1:"])
+        check(try live.apply(bigger) == 0, "tolera paneles abiertos a mano")
+        after = state()
+        check(shell(tmux + ["list-panes", "-t", "=mi-sesion-v1:"]).1.split(separator: "\n").count == 5, "no cierra el panel manual")
+        check(before.allSatisfy { after[$0.key]?.pid == $0.value.pid }, "sigue sin reiniciar: \(after)")
+        let style = shell(tmux + ["show-options", "-w", "-v", "-t", "=mi-sesion-v1:", "window-style"]).1
+        check(style.contains("colour234"), "modo oscuro: \(style)")
+
+        let pidsBeforeAdd = shell(tmux + ["list-panes", "-t", "=mi-sesion-v1:", "-F", "#{pane_id}|#{pane_pid}"]).1
+        let liveOutput = root.appendingPathComponent("live-button-cwd")
+        let livePane = Pane(name: "Desde espacio", command: "pwd > \(TmuxScript.quote(liveOutput.path))", folder: odd.path)
+        let newPaneID = try live.addAgent(livePane, sessionName: session.tmuxName)
+        check(newPaneID.hasPrefix("%"), "añade un panel a la sesión activa")
+        let pidsAfterAdd = shell(tmux + ["list-panes", "-t", "=mi-sesion-v1:", "-F", "#{pane_id}|#{pane_pid}"]).1
+        check(pidsBeforeAdd.split(separator: "\n").allSatisfy { pidsAfterAdd.contains(String($0)) },
+              "añadir desde el espacio de trabajo conserva los procesos existentes")
+        let newMetadata = shell(tmux + ["display-message", "-p", "-t", newPaneID, "#{@agent}|#{@pane_id}"]).1
+        check(newMetadata.trimmingCharacters(in: .newlines) == "Desde espacio|\(livePane.id.uuidString)",
+              "el panel nuevo conserva nombre e identificador")
+        let liveDeadline = Date().addingTimeInterval(10)
+        while Date() < liveDeadline && !FileManager.default.fileExists(atPath: liveOutput.path) {
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+        let liveCWD = (try? String(contentsOf: liveOutput, encoding: .utf8))?.trimmingCharacters(in: .newlines)
+        check(liveCWD.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path } == odd.resolvingSymlinksInPath().path,
+              "el agente nuevo se ejecuta en el proyecto elegido")
+        var savedLayout = bigger
+        savedLayout.appendLivePane(livePane)
+        check(savedLayout.layout.panes.count == bigger.layout.panes.count + 1 &&
+              savedLayout.layout.panes.last == livePane &&
+              Array(savedLayout.layout.panes.dropLast()) == bigger.layout.panes,
+              "la configuración guardada conserva los agentes anteriores y el nuevo")
+        let invalid = Pane(name: "inválido", command: "", folder: root.appendingPathComponent("no-existe").path)
+        check((try? live.addAgent(invalid, sessionName: session.tmuxName)) == nil &&
+              shell(tmux + ["list-panes", "-t", "=mi-sesion-v1:", "-F", "#{pane_id}|#{pane_pid}"]).1 == pidsAfterAdd,
+              "una carpeta inválida no crea ni modifica paneles")
+
+        let currentPID = Int32(shell(tmux + ["list-clients", "-F", "#{client_pid}"]).1.trimmingCharacters(in: .whitespacesAndNewlines))!
+        let router = TmuxDropRouter(tmux: tmux)
+        func select(_ id: String) throws -> LivePaneSelection {
+            let geometry = shell(tmux + ["display-message", "-p", "-t", id, "#{pane_left}|#{pane_top}"]).1
+                .trimmingCharacters(in: .newlines).split(separator: "|").compactMap { Int($0) }
+            return try router.inspect(clientPID: currentPID, session: session.tmuxName,
+                                      column: geometry[0] + 1, row: geometry[1] + 1, cols: 180, rows: 48)
+        }
+        let candidate = try select(newPaneID)
+        check(candidate.paneID == newPaneID && candidate.savedPaneID == livePane.id &&
+              candidate.displayName == livePane.name, "el clic identifica el panel y sus metadatos")
+        var selectionState = LiveSelectionState()
+        selectionState.begin()
+        _ = selectionState.finish(candidate)
+        selectionState.begin()
+        check(selectionState.selected == candidate, "un segundo clic conserva visible la selección anterior")
+        _ = selectionState.finish(candidate)
+        check(selectionState.selected == candidate, "un segundo clic en el mismo panel mantiene su selección")
+        let otherPaneID = String(pidsBeforeAdd.split(separator: "\n")[0].split(separator: "|")[0])
+        let otherCandidate = try select(otherPaneID)
+        selectionState.begin()
+        check(selectionState.requestConfirmation() == nil,
+              "espera a identificar el panel antes de confirmar mientras se procesa un clic")
+        let queued = selectionState.finish(otherCandidate)
+        check(queued.confirmation == otherCandidate && !queued.failed,
+              "la confirmación pendiente usa el último panel seleccionado, no el anterior")
+        selectionState.begin()
+        _ = selectionState.requestConfirmation()
+        let failed = selectionState.finish(nil)
+        check(failed.confirmation == nil && failed.failed && selectionState.selected == nil,
+              "no confirma ningún panel si falla la identificación")
+        _ = shell(tmux + ["set-option", "-p", "-t", newPaneID, "@agent", "cambiado"])
+        check((try? router.remove(candidate)) == nil &&
+              shell(tmux + ["list-panes", "-t", "=mi-sesion-v1:", "-F", "#{pane_id}|#{pane_pid}"]).1 == pidsAfterAdd,
+              "rechaza una selección cuya identidad cambió")
+        _ = shell(tmux + ["set-option", "-p", "-t", newPaneID, "@agent", livePane.name])
+        _ = shell(tmux + ["new-session", "-d", "-s", "linked"])
+        _ = shell(tmux + ["link-window", "-s", candidate.windowID, "-t", "=linked:"])
+        check((try? router.remove(candidate)) == nil, "no elimina un panel compartido con otra sesión")
+        _ = shell(tmux + ["unlink-window", "-t", "=linked:1"])
+        _ = shell(tmux + ["kill-session", "-t", "=linked"])
+        _ = shell(tmux + ["send-keys", "-t", newPaneID, "sleep 30", "Enter"])
+        let processDeadline = Date().addingTimeInterval(5)
+        var currentCommand = ""
+        while Date() < processDeadline && currentCommand != "sleep" {
+            Thread.sleep(forTimeInterval: 0.1)
+            currentCommand = shell(tmux + ["display-message", "-p", "-t", newPaneID, "#{pane_current_command}"])
+                .1.trimmingCharacters(in: .newlines)
+        }
+        check(currentCommand == "sleep" && candidate.command != currentCommand,
+              "simula un agente cuyo comando activo cambió después de la selección")
+        let otherID = pidsBeforeAdd.split(separator: "\n")[0].split(separator: "|")[0]
+        _ = shell(tmux + ["select-pane", "-t", String(otherID)])
+        let application = NSApplication.shared
+        application.setActivationPolicy(.prohibited)
+        let testWindow = NSWindow(contentRect: NSRect(x: -20000, y: -20000, width: 330, height: 200),
+                                  styleMask: [.borderless], backing: .buffered, defer: false)
+        let probe = AgentControlsProbe(selected: candidate, router: router)
+        let host = NSHostingView(rootView: AgentControlsProbeView(probe: probe))
+        testWindow.contentView = host
+        func updateControls() {
+            host.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+            host.layoutSubtreeIfNeeded()
+        }
+        func controlButtons(_ view: NSView) -> [NSButton] {
+            let own = (view as? NSButton).map { [$0] } ?? []
+            return own + view.subviews.flatMap(controlButtons)
+        }
+        func buttonsInOrder() -> [NSButton] {
+            controlButtons(host).sorted {
+                $0.convert($0.bounds, to: host).minX < $1.convert($1.bounds, to: host).minX
+            }
+        }
+        func clickEvent(_ view: NSView) -> NSEvent {
+            let point = view.convert(NSPoint(x: view.bounds.midX, y: view.bounds.midY), to: nil)
+            return NSEvent.mouseEvent(with: .leftMouseDown, location: point, modifierFlags: [],
+                                      timestamp: 0, windowNumber: testWindow.windowNumber, context: nil,
+                                      eventNumber: 1, clickCount: 1, pressure: 1)!
+        }
+        updateControls()
+        check(!testWindow.isVisible && buttonsInOrder().count == 1, "el control de borrado se prueba sin mostrar ventanas")
+        let buttonEvent = clickEvent(buttonsInOrder()[0])
+        check(!GridClickRouting.targetsTerminal(buttonEvent, terminal: probe.terminal),
+              "pulsar Borrar agente no se interpreta como clic en la terminal")
+        check(GridClickRouting.targetsTerminal(clickEvent(probe.terminal), terminal: probe.terminal),
+              "un clic real dentro de la terminal sí selecciona el panel")
+        buttonsInOrder()[0].performClick(nil)
+        updateControls()
+        check(probe.confirmation == candidate && buttonsInOrder().count == 2 &&
+              buttonsInOrder().allSatisfy({ !$0.isHiddenOrHasHiddenAncestor && $0.isEnabled }) && probe.removed == nil,
+              "pulsar Borrar agente muestra Cancelar y Sí, borrar sin cerrar el panel")
+        check(buttonsInOrder().allSatisfy { !GridClickRouting.targetsTerminal(clickEvent($0), terminal: probe.terminal) },
+              "los botones de confirmación no se interpretan como clics en la terminal")
+        buttonsInOrder()[0].performClick(nil)
+        updateControls()
+        check(probe.confirmation == nil && buttonsInOrder().count == 1 && probe.removed == nil &&
+              shell(tmux + ["list-panes", "-t", "=mi-sesion-v1:", "-F", "#{pane_id}|#{pane_pid}"]).1 == pidsAfterAdd,
+              "Cancelar vuelve al control sin borrar el agente")
+        buttonsInOrder()[0].performClick(nil)
+        updateControls()
+        check(buttonsInOrder().count == 2, "la confirmación se puede abrir de nuevo")
+        _ = shell(tmux + ["set-option", "-p", "-t", newPaneID, "@agent", "cambiado otra vez"])
+        buttonsInOrder()[1].performClick(nil)
+        updateControls()
+        check(probe.confirmation == nil && probe.removed == nil && probe.removeError != nil &&
+              probe.notice != nil && buttonsInOrder().count == 1 &&
+              shell(tmux + ["list-panes", "-t", "=mi-sesion-v1:", "-F", "#{pane_id}|#{pane_pid}"]).1 == pidsAfterAdd,
+              "muestra el error sin perder el panel cuando la identidad cambió")
+        _ = shell(tmux + ["set-option", "-p", "-t", newPaneID, "@agent", livePane.name])
+        probe.notice = nil
+        probe.removeError = nil
+        buttonsInOrder()[0].performClick(nil)
+        updateControls()
+        check(buttonsInOrder().count == 2, "permite volver a confirmar después de un error")
+        buttonsInOrder()[1].performClick(nil)
+        updateControls()
+        check(probe.confirmation == nil && probe.removed == candidate && probe.removeError == nil,
+              "Sí, borrar cierra el panel confirmado aunque cambie su comando activo")
+        testWindow.close()
+        let afterRemoval = shell(tmux + ["list-panes", "-t", "=mi-sesion-v1:", "-F", "#{pane_id}|#{pane_pid}"]).1
+        check(afterRemoval.split(separator: "\n").count == pidsBeforeAdd.split(separator: "\n").count &&
+              pidsBeforeAdd.split(separator: "\n").allSatisfy { afterRemoval.contains(String($0)) },
+              "cierra solo el panel confirmado aunque cambie el foco y conserva los demás procesos")
+        check((try? router.remove(candidate)) == nil, "rechaza un panel que ya desapareció")
+        check(savedLayout.layout.removing(livePane.id) == bigger.layout,
+              "quitar el agente del diseño conserva la configuración anterior")
+        for id in afterRemoval.split(separator: "\n").dropFirst().map({ String($0.split(separator: "|")[0]) }) {
+            _ = shell(tmux + ["kill-pane", "-t", id])
+        }
+        let only = try select(String(otherID))
+        check((try? router.remove(only)) == nil &&
+              shell(tmux + ["has-session", "-t", "=mi-sesion-v1"]).0 == 0,
+              "no cierra el último panel ni termina la sesión")
+
+        testAppearance()
+        testFilePanel()
+        try testIdleIndicators(root: root, socket: socket)
+        print("OK")
+    }
+}
