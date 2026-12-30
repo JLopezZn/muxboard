@@ -244,6 +244,8 @@ enum Folders {
 
 enum TmuxScript {
     static let legacyPaneBorderFormat = "#[fg=colour16,bg=colour226,bold] #{@agent} #[default]"
+    /// Fondo que versiones anteriores ponían a la ventana; se quita al reconectar.
+    static let legacyWindowStyle = "bg=colour234,fg=colour252"
     static let paneBorderFormat = "#[fg=colour16,bg=colour226,bold] #{@agent}#{?#{pane_last_output_time},#{?#{e|>=:#{t/d:pane_last_output_time},30}, ◦,},} #[default]"
 
     static func quote(_ s: String) -> String {
@@ -263,13 +265,18 @@ enum TmuxScript {
     /// Opciones de ventana tmux para el nombre de cada panel y el modo oscuro.
     /// Un valor nil quita la opción.
     static func windowOptions(_ session: Session) -> [(String, String?)] {
-        var options: [(String, String?)] = [("pane-border-status", "top"), ("pane-border-format", paneBorderFormat)]
+        // Sin window-style: tmux no lo aplica al panel activo (usa window-active-style), así que al
+        // hacer clic el panel cambiaba de fondo y los demás se veían sombreados.
+        var options: [(String, String?)] = [
+            ("pane-border-status", "top"),
+            ("pane-border-format", paneBorderFormat),
+            ("window-style", nil),
+        ]
         if session.isDark {
             // Con transparencia tmux no debe pintar el fondo: lo pone el perfil de Terminal.
             let solid = session.backgroundOpacity == 100
             let background = solid ? "bg=colour234," : ""
             options += [
-                ("window-style", solid ? "bg=colour234,fg=colour252" : nil),
                 ("pane-border-style", background + "fg=colour240"),
                 ("pane-active-border-style", background + "fg=colour39"),
             ]

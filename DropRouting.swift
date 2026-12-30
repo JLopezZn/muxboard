@@ -153,6 +153,10 @@ struct TmuxDropRouter {
             try run(["set-option", "-w", "-t", fields[1], "pane-border-format", TmuxScript.paneBorderFormat])
         }
         try run(["set-option", "-t", fields[0], "status-interval", "1"])
+        // Sesiones creadas con versiones anteriores: quita el fondo que sombreaba los paneles inactivos.
+        if (try? run(["show-options", "-w", "-v", "-t", fields[1], "window-style"])) == TmuxScript.legacyWindowStyle {
+            try run(["set-option", "-w", "-u", "-t", fields[1], "window-style"])
+        }
     }
 
     private func layout(tty: String, column: Int, row: Int, cols: Int, rows: Int) throws -> (String, GridPane) {

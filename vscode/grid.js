@@ -7,7 +7,8 @@ const binary = ['/opt/homebrew/bin/tmux', '/usr/local/bin/tmux', '/usr/bin/tmux'
 const STYLE = [
   ['pane-border-status', 'top'],
   ['pane-border-format', '#[fg=colour16,bg=colour226,bold] #{@agent} #[default]'],
-  ['window-style', 'bg=colour234,fg=colour252'],
+  // Sin fondo de ventana: tmux no lo aplica al panel activo y los demás se ven sombreados.
+  ['window-style', null],
   ['pane-border-style', 'bg=colour234,fg=colour240'],
   ['pane-active-border-style', 'bg=colour234,fg=colour39']
 ];
@@ -69,7 +70,10 @@ function create(socket = []) {
       pane = await run('new-session', '-d', '-s', session, '-x', '200', '-y', '50', ...print);
       await run('set-option', '-t', target(session), 'mouse', 'on');
       await run('set-option', '-t', target(session), 'status-style', 'bg=colour236,fg=colour252');
-      for (const [option, value] of STYLE) await run('set-option', '-w', '-t', target(session), option, value);
+      for (const [option, value] of STYLE) {
+        if (value === null) await run('set-option', '-w', '-u', '-t', target(session), option);
+        else await run('set-option', '-w', '-t', target(session), option, value);
+      }
     }
     await run('set-option', '-p', '-t', pane, '@agent', label);
     await start(pane, command);

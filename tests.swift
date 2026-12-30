@@ -494,6 +494,7 @@ struct Tests {
 
         _ = shell(tmux + ["set-option", "-w", "-t", target, "pane-border-format", "custom title"])
         _ = shell(tmux + ["set-option", "-t", target, "status-interval", "7"])
+        _ = shell(tmux + ["set-option", "-w", "-t", target, "window-style", TmuxScript.legacyWindowStyle])
         let router = TmuxDropRouter(tmux: tmux)
         try router.enableIdleIndicator(session: session.tmuxName)
         check(shell(tmux + ["show-options", "-w", "-v", "-t", target, "pane-border-format"]).1
@@ -501,6 +502,9 @@ struct Tests {
               shell(tmux + ["show-options", "-v", "-t", target, "status-interval"]).1
             .trimmingCharacters(in: .newlines) == "7",
               "no modifica un grid con un formato de usuario")
+        check(shell(tmux + ["show-options", "-w", "-v", "-t", target, "window-style"]).1
+            .trimmingCharacters(in: .newlines) == TmuxScript.legacyWindowStyle,
+              "no le quita el fondo a un grid que no es de Muxboard")
         _ = shell(tmux + ["set-option", "-w", "-t", target, "pane-border-format", TmuxScript.legacyPaneBorderFormat])
         try router.enableIdleIndicator(session: session.tmuxName)
         check(shell(tmux + ["show-options", "-w", "-v", "-t", target, "pane-border-format"]).1
@@ -508,6 +512,9 @@ struct Tests {
               shell(tmux + ["show-options", "-v", "-t", target, "status-interval"]).1
             .trimmingCharacters(in: .newlines) == "1",
               "activa el indicador en una sesión existente de Muxboard")
+        check(shell(tmux + ["show-options", "-w", "-v", "-t", target, "window-style"]).1
+            .trimmingCharacters(in: .newlines).isEmpty,
+              "quita el fondo que sombreaba los paneles en sesiones de versiones anteriores")
 
         let attach = "env -u TMUX " + (tmux + ["-u", "attach-session", "-t", target])
             .map(TmuxScript.quote).joined(separator: " ")
@@ -962,7 +969,7 @@ struct Tests {
         check(shell(tmux + ["list-panes", "-t", "=mi-sesion-v1:"]).1.split(separator: "\n").count == 5, "no cierra el panel manual")
         check(before.allSatisfy { after[$0.key]?.pid == $0.value.pid }, "sigue sin reiniciar: \(after)")
         let style = shell(tmux + ["show-options", "-w", "-v", "-t", "=mi-sesion-v1:", "window-style"]).1
-        check(style.contains("colour234"), "modo oscuro: \(style)")
+        check(style.isEmpty, "no sombrea los paneles inactivos: \(style)")
 
         let pidsBeforeAdd = shell(tmux + ["list-panes", "-t", "=mi-sesion-v1:", "-F", "#{pane_id}|#{pane_pid}"]).1
         let liveOutput = root.appendingPathComponent("live-button-cwd")

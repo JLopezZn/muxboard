@@ -27,6 +27,8 @@ test('agregar, mover y cerrar agentes del grid', async t => {
   assert.deepStrictEqual(agents.slice(0, 2).map(a => [a.name, a.folder]), [['api', root], ['api 2', other]]);
   assert.strictEqual(agents[1].command, command);
   assert.deepStrictEqual(await grid.sessions(), [session]);
+  assert.strictEqual(await grid.run('show-options', '-w', '-v', '-t', `=${session}:`, 'window-style'), '',
+    'sin fondo de ventana que sombree los paneles inactivos');
   const wait = async () => {
     for (let i = 0; i < 50 && !fs.existsSync(`${root}/out`); i++) await new Promise(r => setTimeout(r, 100));
     return fs.readFileSync(`${root}/out`, 'utf8').trim();
