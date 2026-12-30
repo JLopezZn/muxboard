@@ -302,3 +302,21 @@ struct WheelAccumulator {
 
     mutating func reset() { pending = 0 }
 }
+
+/// Respuestas de la terminal del grid hacia tmux.
+enum TerminalReplies {
+    /// SwiftTerm se presenta como VT525 con edición rectangular y márgenes laterales; tmux entonces
+    /// redibuja paneles con DECSLRM/DECFRA, que SwiftTerm no ejecuta bien (renglones en blanco o negros
+    /// con apps como Copilot). Se presenta como VT220 con color para que tmux use lo básico.
+    static let basicDeviceAttributes: [UInt8] = Array("\u{1b}[?62;22c".utf8)
+
+    static func filter(_ data: ArraySlice<UInt8>) -> ArraySlice<UInt8> {
+        // Respuesta primaria de atributos (DA1): ESC [ ? 6 5 ... c
+        let prefix: [UInt8] = Array("\u{1b}[?65".utf8)
+        guard data.count >= prefix.count + 1, data.starts(with: prefix), data.last == UInt8(ascii: "c"),
+              data.dropFirst(3).dropLast().allSatisfy({ $0 == UInt8(ascii: ";") || (48...57).contains($0) }) else {
+            return data
+        }
+        return basicDeviceAttributes[...]
+    }
+}

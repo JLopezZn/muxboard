@@ -1133,8 +1133,20 @@ struct Tests {
         try testIdleIndicators(root: root, socket: socket)
         try testWorktrees()
         testTmuxSessions()
+        testTerminalReplies()
         try testUpdater()
         print("OK")
+    }
+
+    /// El grid no le anuncia a tmux márgenes laterales ni edición rectangular (SwiftTerm los dibuja mal).
+    static func testTerminalReplies() {
+        let da1 = Array("\u{1b}[?65;4;1;2;6;21;22;17;28c".utf8)
+        check(Array(TerminalReplies.filter(da1[...])) == Array("\u{1b}[?62;22c".utf8),
+              "la respuesta DA1 se presenta como VT220 con color")
+        for other in ["\u{1b}[>65;20;1c", "\u{1b}]11;rgb:1c1c/1c1c/1c1c\u{1b}\\", "hola", "\u{1b}[?65;4x"] {
+            let bytes = Array(other.utf8)
+            check(Array(TerminalReplies.filter(bytes[...])) == bytes, "no toca otras respuestas: \(other.debugDescription)")
+        }
     }
 
     /// «Actualizar Muxboard» con un GitHub de mentira (repo bare) y un build.sh falso.

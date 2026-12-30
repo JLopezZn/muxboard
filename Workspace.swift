@@ -1157,7 +1157,7 @@ final class GridTerminal: TerminalView, TerminalViewDelegate, LocalProcessDelega
         return true
     }
 
-    func send(source: TerminalView, data: ArraySlice<UInt8>) { client?.send(data: data) }
+    func send(source: TerminalView, data: ArraySlice<UInt8>) { client?.send(data: TerminalReplies.filter(data)) }
     func dataReceived(slice: ArraySlice<UInt8>) { feed(byteArray: slice) }
     func processTerminated(_ source: LocalProcess, exitCode: Int32?) {}
     func getWindowSize() -> winsize {
