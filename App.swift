@@ -109,6 +109,29 @@ final class Store: ObservableObject {
         }
     }
 
+    /// Guarda en la sesión el acomodo hecho en vivo. Solo si el grid tiene exactamente los agentes guardados.
+    func recordLiveLayout(sessionName: String, _ transform: (Node) -> Node?) -> LiveAgentSaveResult {
+        guard let original = saved.values.first(where: { $0.tmuxName == sessionName }),
+              let index = drafts.firstIndex(where: { $0.id == original.id }) else { return .untracked }
+        guard let layout = transform(original.layout) else { return .failed }
+        var updated = original
+        updated.layout = layout
+        let draftWasSaved = drafts[index] == original
+        if draftWasSaved {
+            drafts[index] = updated
+        } else if let draftLayout = transform(drafts[index].layout) {
+            drafts[index].layout = draftLayout
+        }
+        saved[original.id] = updated
+        do {
+            try persist()
+            return .saved
+        } catch {
+            saved[original.id] = original
+            return .failed
+        }
+    }
+
     private func persist() throws {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let list = drafts.compactMap { saved[$0.id] }

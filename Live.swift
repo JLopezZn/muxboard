@@ -150,6 +150,37 @@ struct LiveSession {
             let strip = Node.grid(Array(repeating: 1, count: extras), reusing: [])
             full = .split(Split(sideBySide: false, ratio: 0.75, first: full, second: strip))
         }
+        try select(full, window: window)
+    }
+
+    /// Acomoda todos los paneles de la ventana activa del grid sin cerrar ninguno.
+    /// Devuelve el `@pane_id` de cada panel en el orden en que quedaron.
+    @discardableResult
+    func rearrange(sessionName: String, as arrangement: GridArrangement) throws -> [String] {
+        let running = try panes("=\(sessionName):")
+        let window = try run(["display-message", "-p", "-t", "=\(sessionName):", "#{window_id}"])
+        let ordered = try run(["list-panes", "-t", window, "-F", "#{pane_id}"]).split(separator: "\n").map(String.init)
+        let placeholders = ordered.map { _ in Pane() }
+        try select(arrangement.layout(placeholders), window: window)
+        return ordered.map { id in running.first { $0.id == id }?.paneID ?? "" }
+    }
+
+    /// Mueve un panel un lugar antes (-1) o después (+1) en el orden del grid; los tamaños se conservan.
+    /// Devuelve el `@pane_id` de ambos paneles, o nil si ya estaba en la orilla.
+    @discardableResult
+    func move(pane: String, by offset: Int) throws -> (moved: String, other: String)? {
+        let window = try run(["display-message", "-p", "-t", pane, "#{window_id}"])
+        let rows = try run(["list-panes", "-t", window, "-F", "#{pane_id}\t#{@pane_id}"]).split(separator: "\n").map {
+            $0.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
+        }
+        guard let i = rows.firstIndex(where: { $0[0] == pane }), rows.indices.contains(i + offset) else { return nil }
+        let other = rows[i + offset]
+        try run(["swap-pane", "-d", "-s", pane, "-t", other[0]])
+        try run(["select-pane", "-t", pane])
+        return (rows[i].count > 1 ? rows[i][1] : "", other.count > 1 ? other[1] : "")
+    }
+
+    private func select(_ full: Node, window: String) throws {
         let size = try run(["display-message", "-p", "-t", window, "#{window_width} #{window_height}"])
             .split(separator: " ").compactMap { Int($0) }
         let body = Self.cells(full, x: 0, y: 0, width: size[0], height: size[1])

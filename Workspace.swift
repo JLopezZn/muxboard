@@ -24,6 +24,7 @@ final class WorkspaceModel: ObservableObject {
     @Published var searching = false
     @Published var addingAgent = false
     @Published var removingAgent = false
+    @Published var arranging = false
     @Published var removalNotice: String?
     @Published var agentSelection = LiveSelectionState()
     @Published var browseChanges = false
@@ -431,13 +432,13 @@ struct WorkspaceView: View {
                 LiveAgentControls(selected: model.agentSelection.selected?.sessionName == model.selectedSession
                                   ? model.agentSelection.selected : nil,
                                   confirmation: $removalCandidate,
-                                  disabled: model.removingAgent || model.addingAgent,
+                                  disabled: model.removingAgent || model.addingAgent || model.arranging,
                                   removing: model.removingAgent, notice: model.removalNotice,
                                   requestRemoval: {
                     if let candidate = model.agentSelection.requestConfirmation() {
                         removalCandidate = candidate
                     }
-                }, remove: removeLiveAgent)
+                }, remove: removeLiveAgent, move: moveLiveAgent)
                 Divider()
             }
             if let id = model.builderID, let index = store.drafts.firstIndex(where: { $0.id == id }) {
@@ -530,6 +531,7 @@ struct WorkspaceView: View {
             HStack(spacing: 12) {
                 newSessionButton
                 addAgentButton
+                arrangeMenu
                 savedSessionsMenu
             }
             .fixedSize(horizontal: true, vertical: false)
@@ -538,7 +540,10 @@ struct WorkspaceView: View {
                     newSessionButton
                     addAgentButton
                 }
-                savedSessionsMenu
+                HStack(spacing: 12) {
+                    arrangeMenu
+                    savedSessionsMenu
+                }
             }
         }
     }
@@ -558,6 +563,24 @@ struct WorkspaceView: View {
             } label: { Label("Añadir agente", systemImage: "plus.rectangle.on.rectangle") }
             .disabled(model.addingAgent || model.removingAgent)
             .help("Añadir un panel sin reiniciar los agentes actuales")
+        }
+    }
+
+    @ViewBuilder private var arrangeMenu: some View {
+        if !model.selectedSession.isEmpty && model.builderID == nil {
+            Menu {
+                ForEach(GridArrangement.allCases) { arrangement in
+                    Button {
+                        rearrangeLive(arrangement)
+                    } label: { Label(arrangement.title, systemImage: arrangement.symbol) }
+                }
+            } label: {
+                Label("Reorganizar", systemImage: "square.grid.3x2")
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .disabled(model.arranging || model.addingAgent || model.removingAgent)
+            .help("Acomodar los paneles del grid sin cerrar los agentes")
         }
     }
 
@@ -663,6 +686,49 @@ struct WorkspaceView: View {
                     case .failed:
                         model.error = "El agente está corriendo, pero no se pudo guardar la configuración. Abre Sesiones y guarda el borrador."
                     }
+                case .failure(let error):
+                    model.error = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func rearrangeLive(_ arrangement: GridArrangement) {
+        guard let tmux = store.tmuxPath, !model.arranging else { return }
+        let sessionName = model.selectedSession
+        model.arranging = true
+        model.removalNotice = nil
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = Result { try LiveSession(tmux: [tmux]).rearrange(sessionName: sessionName, as: arrangement) }
+            DispatchQueue.main.async {
+                model.arranging = false
+                switch result {
+                case .success(let order):
+                    if store.recordLiveLayout(sessionName: sessionName, { arrangement.saved($0, liveOrder: order) }) == .failed {
+                        model.removalNotice = "El grid se reorganizó, pero no coincide con la sesión guardada; el acomodo no se guardó."
+                    }
+                case .failure(let error):
+                    model.error = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func moveLiveAgent(_ selection: LivePaneSelection, by offset: Int) {
+        guard let tmux = store.tmuxPath, !model.arranging else { return }
+        model.arranging = true
+        model.removalNotice = nil
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = Result { try LiveSession(tmux: [tmux]).move(pane: selection.paneID, by: offset) }
+            DispatchQueue.main.async {
+                model.arranging = false
+                switch result {
+                case .success(let swap?):
+                    if store.recordLiveLayout(sessionName: selection.sessionName, { GridArrangement.swapped($0, swap.moved, swap.other) }) == .failed {
+                        model.removalNotice = "El agente se movió, pero no está en la sesión guardada; el acomodo no se guardó."
+                    }
+                case .success(nil):
+                    break
                 case .failure(let error):
                     model.error = error.localizedDescription
                 }

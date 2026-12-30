@@ -87,6 +87,13 @@ indirect enum Node: Codable, Equatable {
         return .split(s)
     }
 
+    /// Intercambia la posición de dos paneles; el tamaño de cada celda no cambia.
+    func swapping(_ a: UUID, _ b: UUID) -> Node {
+        let all = panes
+        guard let first = all.first(where: { $0.id == a }), let second = all.first(where: { $0.id == b }) else { return self }
+        return mapPanes { $0.id == a ? second : $0.id == b ? first : $0 }
+    }
+
     /// `counts` = paneles por columna (o por fila). Reutiliza los paneles existentes en orden.
     static func grid(_ counts: [Int], columns: Bool = true, reusing old: [Pane]) -> Node {
         var queue = old
@@ -111,6 +118,77 @@ indirect enum Node: Codable, Equatable {
             chain((0..<count).map { _ in nextPane() }, sideBySide: !columns)
         }
         return chain(groups, sideBySide: columns)
+    }
+}
+
+/// Formas de acomodar un grid que ya está corriendo, según cuántos paneles tiene.
+enum GridArrangement: String, CaseIterable, Identifiable {
+    case columns, rows, mosaic, twoColumns, twoRows, mainLeft, mainTop
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .columns: return "Columnas"
+        case .rows: return "Filas"
+        case .mosaic: return "Mosaico"
+        case .twoColumns: return "2 columnas"
+        case .twoRows: return "2 filas"
+        case .mainLeft: return "Principal a la izquierda"
+        case .mainTop: return "Principal arriba"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .columns: return "rectangle.split.3x1"
+        case .rows: return "rectangle.split.1x2"
+        case .mosaic: return "square.grid.2x2"
+        case .twoColumns: return "rectangle.split.2x1"
+        case .twoRows: return "rectangle.split.1x2"
+        case .mainLeft: return "rectangle.leadinghalf.inset.filled"
+        case .mainTop: return "rectangle.tophalf.inset.filled"
+        }
+    }
+
+    /// Paneles por grupo y si los grupos van lado a lado (columnas) o apilados (filas).
+    func counts(_ n: Int) -> (counts: [Int], columns: Bool) {
+        let n = max(1, n)
+        func split(_ total: Int, into groups: Int) -> [Int] {
+            let groups = max(1, min(groups, total))
+            return (0..<groups).map { total / groups + ($0 < total % groups ? 1 : 0) }
+        }
+        switch self {
+        case .columns: return (Array(repeating: 1, count: n), true)
+        case .rows: return (Array(repeating: 1, count: n), false)
+        case .mosaic: return (split(n, into: Int(Double(n).squareRoot().rounded(.up))), true)
+        case .twoColumns: return (split(n, into: 2), true)
+        case .twoRows: return (split(n, into: 2), false)
+        case .mainLeft: return (n == 1 ? [1] : [1, n - 1], true)
+        case .mainTop: return (n == 1 ? [1] : [1, n - 1], false)
+        }
+    }
+
+    func layout(_ panes: [Pane]) -> Node {
+        let (counts, columns) = counts(panes.count)
+        return Node.grid(counts, columns: columns, reusing: panes)
+    }
+
+    /// El diseño guardado con este acomodo, siguiendo el orden en vivo (`@pane_id` de cada panel).
+    /// nil si el grid en vivo no tiene exactamente los mismos agentes que el guardado.
+    func saved(_ layout: Node, liveOrder: [String]) -> Node? {
+        let byID = Dictionary(layout.panes.map { ($0.id.uuidString, $0) }, uniquingKeysWith: { first, _ in first })
+        let ordered = liveOrder.compactMap { byID[$0] }
+        guard ordered.count == liveOrder.count, ordered.count == layout.panes.count,
+              Set(ordered.map(\.id)).count == ordered.count else { return nil }
+        return self.layout(ordered)
+    }
+
+    /// El diseño guardado tras intercambiar dos paneles en vivo; nil si alguno no está guardado.
+    static func swapped(_ layout: Node, _ a: String, _ b: String) -> Node? {
+        let ids = Set(layout.panes.map(\.id.uuidString))
+        guard ids.contains(a), ids.contains(b), let first = UUID(uuidString: a), let second = UUID(uuidString: b) else { return nil }
+        return layout.swapping(first, second)
     }
 }
 

@@ -1000,6 +1000,37 @@ struct Tests {
               shell(tmux + ["list-panes", "-t", "=mi-sesion-v1:", "-F", "#{pane_id}|#{pane_pid}"]).1 == pidsAfterAdd,
               "una carpeta inválida no crea ni modifica paneles")
 
+        // Reorganizar el grid en vivo no reinicia agentes y sigue el acomodo pedido.
+        func geometry() -> [(id: String, pid: String, left: Int, top: Int, width: Int, height: Int)] {
+            shell(tmux + ["list-panes", "-t", "=mi-sesion-v1:", "-F", "#{pane_id}|#{pane_pid}|#{pane_left}|#{pane_top}|#{pane_width}|#{pane_height}"]).1
+                .split(separator: "\n").map {
+                    let f = $0.split(separator: "|").map(String.init)
+                    return (f[0], f[1], Int(f[2])!, Int(f[3])!, Int(f[4])!, Int(f[5])!)
+                }
+        }
+        let pidsBeforeArrange = Set(geometry().map(\.pid))
+        let order = try live.rearrange(sessionName: session.tmuxName, as: .columns)
+        var cells = geometry()
+        check(Set(cells.map(\.pid)) == pidsBeforeArrange, "reorganizar no reinicia agentes")
+        check(order.count == cells.count && cells.allSatisfy { $0.top == cells[0].top } && Set(cells.map(\.left)).count == cells.count,
+              "columnas: todos lado a lado: \(cells)")
+        try live.rearrange(sessionName: session.tmuxName, as: .rows)
+        cells = geometry()
+        check(cells.allSatisfy { $0.left == 0 } && Set(cells.map(\.top)).count == cells.count, "filas: todos apilados: \(cells)")
+        try live.rearrange(sessionName: session.tmuxName, as: .mainLeft)
+        cells = geometry()
+        check(cells[0].left == 0 && cells[0].top == cells.map(\.top).min() && cells.dropFirst().allSatisfy { $0.left > cells[0].width },
+              "principal a la izquierda: \(cells)")
+        let firstPID = cells[0].pid
+        check(try live.move(pane: cells[0].id, by: -1) == nil, "no mueve antes del primero")
+        let swap = try live.move(pane: cells[0].id, by: 1)
+        let moved = geometry()
+        check(swap != nil && moved[0].pid == cells[1].pid && moved[1].pid == firstPID && moved[0].width == cells[0].width,
+              "mover después intercambia lugar y conserva tamaños: \(moved)")
+        check(Set(moved.map(\.pid)) == pidsBeforeArrange, "mover no reinicia agentes")
+        try live.move(pane: cells[0].id, by: -1)
+        check(geometry().map(\.pid) == cells.map(\.pid), "mover antes lo regresa a su lugar")
+
         let currentPID = Int32(shell(tmux + ["list-clients", "-F", "#{client_pid}"]).1.trimmingCharacters(in: .whitespacesAndNewlines))!
         let router = TmuxDropRouter(tmux: tmux)
         func select(_ id: String) throws -> LivePaneSelection {
@@ -1141,11 +1172,31 @@ struct Tests {
         try testWorktrees()
         testTmuxSessions()
         testTerminalReplies()
+        testArrangements()
         try testUpdater()
         print("OK")
     }
 
     /// El grid no le anuncia a tmux márgenes laterales ni edición rectangular (SwiftTerm los dibuja mal).
+    static func testArrangements() {
+        check(GridArrangement.mosaic.counts(5).counts == [2, 2, 1], "mosaico de 5")
+        check(GridArrangement.mosaic.counts(4).counts == [2, 2], "mosaico de 4")
+        check(GridArrangement.twoRows.counts(3) == ([2, 1], false), "2 filas de 3")
+        check(GridArrangement.mainTop.counts(4) == ([1, 3], false), "principal arriba")
+        check(GridArrangement.mainLeft.counts(1).counts == [1], "un solo panel")
+        let panes = (1...4).map { Pane(name: "a\($0)") }
+        let layout = GridArrangement.mosaic.layout(panes)
+        check(layout.panes == panes, "conserva los agentes en orden")
+        let reversed = panes.reversed().map(\.id.uuidString)
+        let saved = GridArrangement.columns.saved(layout, liveOrder: reversed)
+        check(saved?.panes.map(\.id.uuidString) == reversed, "guarda el orden en vivo")
+        check(GridArrangement.columns.saved(layout, liveOrder: Array(reversed.dropLast())) == nil, "no guarda si falta un agente")
+        check(GridArrangement.columns.saved(layout, liveOrder: reversed + [""]) == nil, "no guarda si hay paneles extra")
+        let swapped = GridArrangement.swapped(layout, panes[0].id.uuidString, panes[2].id.uuidString)
+        check(swapped?.panes.map(\.name) == ["a3", "a2", "a1", "a4"], "intercambia dos agentes guardados")
+        check(GridArrangement.swapped(layout, panes[0].id.uuidString, "") == nil, "no intercambia paneles sin guardar")
+    }
+
     static func testTerminalReplies() {
         let da1 = Array("\u{1b}[?65;4;1;2;6;21;22;17;28c".utf8)
         check(Array(TerminalReplies.filter(da1[...])) == Array("\u{1b}[?62;22c".utf8),

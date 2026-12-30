@@ -9,6 +9,7 @@ struct LiveAgentControls: View {
     let notice: String?
     let requestRemoval: () -> Void
     let remove: (LivePaneSelection) -> Void
+    var move: ((LivePaneSelection, Int) -> Void)? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -40,6 +41,12 @@ struct LiveAgentControls: View {
                             .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                     }
                     Spacer(minLength: 4)
+                    if let selected, let move {
+                        NativeButton(title: "Mover antes", symbols: ["arrow.left"], help: "Mover antes en el grid",
+                                     enabled: !disabled) { move(selected, -1) }
+                        NativeButton(title: "Mover después", symbols: ["arrow.right"], help: "Mover después en el grid",
+                                     enabled: !disabled) { move(selected, 1) }
+                    }
                     if selected != nil {
                         NativeButton(title: "Borrar agente", symbol: "trash", destructive: true,
                                      enabled: !disabled, action: requestRemoval)
