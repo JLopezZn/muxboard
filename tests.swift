@@ -311,6 +311,14 @@ struct Tests {
               "conserva las ramas de la tarea borrada")
         // Borrar un solo repo de una tarea: el resto sigue; al quitar el último, la tarea desaparece.
         let both = try Worktrees.createTask(project: workspace, branch: "feat/dos", repos: [workspace + "/api", workspace + "/web"])
+        let options = Worktrees.agentFolders(project: workspace, tree: Worktrees.tree(of: workspace))
+        check(options.first?.path == workspace &&
+              options.contains { $0.path == both && $0.label.contains("Tarea feat-dos") && $0.label.contains("api, web") } &&
+              options.contains { $0.path == both + "/web" && $0.label.contains("web · feat/dos") && $0.label.contains("tarea feat-dos") },
+              "«Añadir agente» ofrece el proyecto, sus tareas y cada worktree: \(options.map(\.label))")
+        let singleOptions = Worktrees.agentFolders(project: single, tree: Worktrees.tree(of: single))
+        check(singleOptions.map(\.path) == [single] + Worktrees.tree(of: single).repos[0].extra.map(\.path),
+              "en un proyecto de un repo ofrece el proyecto y sus worktrees")
         try Worktrees.remove(worktree: both + "/web")
         check(Worktrees.tasks(of: workspace).first { $0.path == both }?.members == [both + "/api"] &&
               fm.fileExists(atPath: both + "/api/README.md"),
@@ -1092,6 +1100,30 @@ struct Tests {
         testFilePanel()
         try testIdleIndicators(root: root, socket: socket)
         try testWorktrees()
+        testTmuxSessions()
         print("OK")
+    }
+
+    /// Selector de grids: separa guardadas, de Muxboard sin guardar y otras de tmux (servidor aislado).
+    static func testTmuxSessions() {
+        let tmux = ["tmux", "-L", "muxboard-test-grupos-\(ProcessInfo.processInfo.processIdentifier)", "-f", "/dev/null"]
+        defer { _ = shell(tmux + ["kill-server"]) }
+        check(TmuxSessions.list(tmux: tmux).isEmpty, "sin servidor tmux no hay sesiones")
+        for name in ["guardada", "huerfana", "mia"] { _ = shell(tmux + ["new-session", "-d", "-s", name]) }
+        _ = shell(tmux + ["split-window", "-t", "=huerfana:"])
+        for target in ["=guardada:", "=huerfana:"] {
+            for id in shell(tmux + ["list-panes", "-t", target, "-F", "#{pane_id}"]).1.split(separator: "\n") {
+                _ = shell(tmux + ["set-option", "-p", "-t", String(id), "@pane_id", UUID().uuidString])
+            }
+        }
+        let live = TmuxSessions.list(tmux: tmux)
+        check(live == [TmuxSessionInfo(name: "guardada", panes: 1, fromMuxboard: true),
+                       TmuxSessionInfo(name: "huerfana", panes: 2, fromMuxboard: true),
+                       TmuxSessionInfo(name: "mia", panes: 1, fromMuxboard: false)],
+              "lista las sesiones con sus paneles y si las creó Muxboard: \(live)")
+        let groups = TmuxSessions.group(live, saved: ["guardada", "no-corre"])
+        check(groups.saved.map(\.name) == ["guardada"] && groups.unsaved.map(\.name) == ["huerfana"] &&
+              groups.others.map(\.name) == ["mia"],
+              "separa guardadas, corriendo sin guardar y otras sesiones de tmux")
     }
 }

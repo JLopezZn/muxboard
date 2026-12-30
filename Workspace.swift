@@ -16,6 +16,7 @@ final class WorkspaceModel: ObservableObject {
     @Published var changes: [GitChange] = []
     @Published var gitRoot: String?
     @Published var sessions: [String] = []
+    @Published var sessionInfos: [TmuxSessionInfo] = []
     @Published var selectedSession = ""
     @Published var error: String?
     @Published var searchQuery = ""
@@ -170,8 +171,10 @@ final class WorkspaceModel: ObservableObject {
 
     func refreshSessions(tmux: String?) {
         guard let tmux else { sessions = []; return }
-        let output = (try? WorkspaceFiles.run(tmux, ["list-sessions", "-F", "#{session_name}"])) ?? ""
-        sessions = output.split(separator: "\n").map(String.init).sorted()
+        let infos = TmuxSessions.list(tmux: [tmux])
+        if sessionInfos != infos { sessionInfos = infos }
+        let names = infos.map(\.name)
+        if sessions != names { sessions = names }
         if !sessions.contains(selectedSession) { selectedSession = "" }
     }
 }
@@ -260,7 +263,7 @@ struct WorkspaceView: View {
                 addLiveAgent(queued.pane, sessionName: queued.sessionName)
             }
         }) { target in
-            LiveAgentSheet(sessionName: target.sessionName, projects: model.folders + model.worktreeFolders,
+            LiveAgentSheet(sessionName: target.sessionName, projects: model.folders, trees: model.trees,
                            initialFolder: model.selectedFolder, commands: store.commands,
                            cancel: { liveAgentTarget = nil },
                            add: { pane in
@@ -489,9 +492,24 @@ struct WorkspaceView: View {
             if model.sessions.isEmpty {
                 Text("Sin sesiones activas").foregroundStyle(.secondary)
             } else {
+                let groups = TmuxSessions.group(model.sessionInfos, saved: Set(store.drafts.map(\.tmuxName)))
                 Picker("Grid", selection: $model.selectedSession) {
                     Text("Selecciona un grid").tag("")
-                    ForEach(model.sessions, id: \.self) { Text($0).tag($0) }
+                    if !groups.saved.isEmpty {
+                        Section("Guardadas") {
+                            ForEach(groups.saved, id: \.name) { Text($0.name).tag($0.name) }
+                        }
+                    }
+                    if !groups.unsaved.isEmpty {
+                        Section("Corriendo sin guardar") {
+                            ForEach(groups.unsaved, id: \.name) { Text($0.name).tag($0.name) }
+                        }
+                    }
+                    if !groups.others.isEmpty {
+                        Section("Otras sesiones de tmux") {
+                            ForEach(groups.others, id: \.name) { Text($0.name).tag($0.name) }
+                        }
+                    }
                 }
                 .labelsHidden()
                 .frame(width: 170)
@@ -735,11 +753,14 @@ struct LiveAgentSheet: View {
     @State private var name = "Nuevo agente"
     @State private var folder: String
     @State private var selectedAgent = ""
+    /// Worktrees y tareas de cada proyecto; se recargan al abrir para incluir los proyectos sin desplegar.
+    @State private var trees: [String: ProjectTree]
 
-    init(sessionName: String, projects: [String], initialFolder: String?, commands: [AgentCommand],
-         cancel: @escaping () -> Void, add: @escaping (Pane) -> Void) {
+    init(sessionName: String, projects: [String], trees: [String: ProjectTree] = [:], initialFolder: String?,
+         commands: [AgentCommand], cancel: @escaping () -> Void, add: @escaping (Pane) -> Void) {
         self.sessionName = sessionName
         self.projects = projects
+        _trees = State(initialValue: trees)
         self.commands = commands
         self.cancel = cancel
         self.add = add
@@ -751,10 +772,12 @@ struct LiveAgentSheet: View {
         return commands.first { $0.id.uuidString == selectedAgent && !$0.command.isEmpty }?.command
     }
 
-    private var folders: [String] {
-        var result: [String] = []
-        for path in [NSHomeDirectory()] + projects + [folder] where !result.contains(path) { result.append(path) }
-        return result
+    private func options(of project: String) -> [(path: String, label: String)] {
+        Worktrees.agentFolders(project: project, tree: trees[project])
+    }
+
+    private var known: Set<String> {
+        Set([NSHomeDirectory()] + projects.flatMap { options(of: $0).map(\.path) })
     }
 
     var body: some View {
@@ -771,12 +794,26 @@ struct LiveAgentSheet: View {
                 Text("Proyecto").font(.caption.bold()).foregroundStyle(.secondary)
                 HStack {
                     Picker("Proyecto", selection: $folder) {
-                        ForEach(folders, id: \.self) { path in
-                            Text(path == NSHomeDirectory() ? "Carpeta personal (~)" : URL(fileURLWithPath: path).lastPathComponent)
-                                .tag(path)
+                        Text("Carpeta personal (~)").tag(NSHomeDirectory())
+                        if !known.contains(folder) {
+                            Text(URL(fileURLWithPath: folder).lastPathComponent).tag(folder)
+                        }
+                        ForEach(projects, id: \.self) { project in
+                            Section(URL(fileURLWithPath: project).lastPathComponent) {
+                                ForEach(options(of: project), id: \.path) { option in
+                                    Text(option.label).tag(option.path)
+                                }
+                            }
                         }
                     }
                     .labelsHidden()
+                    .task {
+                        let roots = projects
+                        let found = await Task.detached(priority: .userInitiated) {
+                            Dictionary(uniqueKeysWithValues: roots.map { ($0, Worktrees.tree(of: $0)) })
+                        }.value
+                        trees = found
+                    }
                     Button("Elegir…") {
                         if let selected = chooseFolder(start: folder) {
                             folder = (selected as NSString).expandingTildeInPath

@@ -28,6 +28,8 @@ final class Store: ObservableObject {
     @Published var paneSelection: UUID?
     @Published var pendingProjectDrop: PendingProjectDrop?
     @Published var running: Set<String> = []
+    /// Sesiones creadas por Muxboard que siguen en tmux pero ya no están en la lista.
+    @Published var unsavedRunning: [TmuxSessionInfo] = []
     @Published var message: String?
     @Published var notice: String?
     @Published var recentFolders = UserDefaults.standard.stringArray(forKey: "recentFolders") ?? [] {
@@ -218,9 +220,15 @@ final class Store: ObservableObject {
 
     func refreshRunning() {
         let names = Set(drafts.map(\.tmuxName))
+        let tmuxPath = self.tmuxPath
         DispatchQueue.global(qos: .utility).async {
-            let found = names.filter { self.isRunning($0) }
-            DispatchQueue.main.async { if self.running != found { self.running = found } }
+            let live = tmuxPath.map { TmuxSessions.list(tmux: [$0]) } ?? []
+            let found = names.intersection(live.map(\.name))
+            let unsaved = TmuxSessions.group(live, saved: names).unsaved
+            DispatchQueue.main.async {
+                if self.running != found { self.running = found }
+                if self.unsavedRunning != unsaved { self.unsavedRunning = unsaved }
+            }
         }
     }
 
@@ -466,6 +474,7 @@ struct RecentFolderList: View {
 struct ContentView: View {
     @ObservedObject var store: Store
     @State private var toDelete: Session?
+    @State private var toTerminate: TmuxSessionInfo?
     @State private var askRunning = false
     private let timer = Timer.publish(every: 3, on: .main, in: .common).autoconnect()
 
@@ -484,10 +493,32 @@ struct ContentView: View {
             Text(store.message ?? "")
         }
         .confirmationDialog("¿Eliminar la sesión \"\(toDelete?.name ?? "")\"?",
-                            isPresented: Binding(get: { toDelete != nil }, set: { if !$0 { toDelete = nil } })) {
-            Button("Eliminar", role: .destructive) { if let s = toDelete { store.delete(s.id) } }
-        } message: {
-            Text("Se borra la configuración guardada. Si está corriendo en tmux, no se cierra.")
+                            isPresented: Binding(get: { toDelete != nil }, set: { if !$0 { toDelete = nil } }),
+                            presenting: toDelete) { s in
+            if store.running.contains(s.tmuxName) {
+                Button("Eliminar y terminar tmux", role: .destructive) {
+                    store.kill(s.tmuxName)
+                    store.delete(s.id)
+                }
+                Button("Eliminar y dejarla corriendo") { store.delete(s.id) }
+            } else {
+                Button("Eliminar", role: .destructive) { store.delete(s.id) }
+            }
+            Button("Cancelar", role: .cancel) {}
+        } message: { s in
+            if store.running.contains(s.tmuxName) {
+                Text("Se borra la configuración guardada. La sesión está corriendo en tmux: puedes terminarla (se cierran sus paneles y lo que corre en ellos, agentes incluidos) o dejarla viva; seguirá apareciendo en «Corriendo sin guardar».")
+            } else {
+                Text("Se borra la configuración guardada.")
+            }
+        }
+        .confirmationDialog("¿Terminar la sesión tmux \"\(toTerminate?.name ?? "")\"?",
+                            isPresented: Binding(get: { toTerminate != nil }, set: { if !$0 { toTerminate = nil } }),
+                            presenting: toTerminate) { info in
+            Button("Terminar sesión", role: .destructive) { store.kill(info.name) }
+            Button("Cancelar", role: .cancel) {}
+        } message: { info in
+            Text("Se cerrarán sus \(info.panes) panel(es) y todo lo que esté corriendo en ellos, agentes incluidos. No se puede deshacer.")
         }
     }
 
@@ -509,6 +540,28 @@ struct ContentView: View {
                     .contextMenu {
                         Button("Duplicar") { store.duplicate(s.id) }
                         Button("Eliminar…", role: .destructive) { toDelete = s }
+                    }
+                }
+            }
+            if !store.unsavedRunning.isEmpty {
+                Section("Corriendo sin guardar") {
+                    ForEach(store.unsavedRunning, id: \.name) { info in
+                        HStack {
+                            Image(systemName: "circle.fill").font(.system(size: 8)).foregroundStyle(Color.orange)
+                            VStack(alignment: .leading) {
+                                Text(info.name)
+                                Text("\(info.panes) panel\(info.panes == 1 ? "" : "es")")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            NativeButton(title: "Terminar…", small: true, help: "Terminar la sesión tmux \(info.name)",
+                                         destructive: true) { toTerminate = info }
+                                .fixedSize()
+                        }
+                        .help("Sigue corriendo en tmux pero no está guardada. Ábrela desde el Espacio de trabajo o termínala.")
+                        .contextMenu {
+                            Button("Terminar sesión…", role: .destructive) { toTerminate = info }
+                        }
                     }
                 }
             }

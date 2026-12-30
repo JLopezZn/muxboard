@@ -183,3 +183,47 @@ struct LiveSession {
         }
     }
 }
+
+/// Sesiones vivas en el servidor tmux, separadas por origen.
+struct TmuxSessionInfo: Equatable, Hashable {
+    let name: String
+    let panes: Int
+    /// La creó Muxboard (sus paneles tienen la marca `@pane_id`).
+    let fromMuxboard: Bool
+}
+
+enum TmuxSessions {
+    /// Lista las sesiones del servidor. Devuelve [] si tmux no corre o no hay servidor.
+    static func list(tmux: [String]) -> [TmuxSessionInfo] {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        process.arguments = tmux + ["list-panes", "-a", "-F", "#{session_name}\t#{@pane_id}"]
+        process.environment = ProcessInfo.processInfo.environment.merging(["LC_ALL": "en_US.UTF-8"]) { _, new in new }
+        let out = Pipe()
+        process.standardOutput = out
+        process.standardError = FileHandle.nullDevice
+        do { try process.run() } catch { return [] }
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else { return [] }
+        var panes: [String: Int] = [:]
+        var marked: Set<String> = []
+        var order: [String] = []
+        for line in String(decoding: data, as: UTF8.self).split(separator: "\n") {
+            let fields = line.split(separator: "\t", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+            guard let name = fields.first, !name.isEmpty else { continue }
+            if panes[name] == nil { order.append(name) }
+            panes[name, default: 0] += 1
+            if fields.count > 1, !fields[1].isEmpty { marked.insert(name) }
+        }
+        return order.sorted().map { TmuxSessionInfo(name: $0, panes: panes[$0]!, fromMuxboard: marked.contains($0)) }
+    }
+
+    /// Reparte las sesiones vivas en: guardadas en Muxboard, de Muxboard sin guardar, y otras de tmux.
+    static func group(_ sessions: [TmuxSessionInfo], saved: Set<String>)
+        -> (saved: [TmuxSessionInfo], unsaved: [TmuxSessionInfo], others: [TmuxSessionInfo]) {
+        (sessions.filter { saved.contains($0.name) },
+         sessions.filter { !saved.contains($0.name) && $0.fromMuxboard },
+         sessions.filter { !saved.contains($0.name) && !$0.fromMuxboard })
+    }
+}

@@ -24,12 +24,6 @@ struct WorktreeRemoval: Identifiable {
 
 extension WorkspaceModel {
     /// Todas las carpetas de worktrees y tareas visibles (para elegir carpeta de un agente).
-    var worktreeFolders: [String] {
-        trees.values.flatMap { tree in
-            tree.repos.flatMap { $0.extra.map(\.path) } + tree.tasks.map(\.path)
-        }.sorted()
-    }
-
     func toggleExpanded(_ folder: String, tmux: String?) {
         if expandedProjects.contains(folder) {
             expandedProjects.remove(folder)

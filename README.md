@@ -29,6 +29,10 @@ Abre Muxboard desde el escritorio. En **Espacio de trabajo**:
 3. En **Selecciona un grid**, elige una sesión tmux activa para verla y usarla a la derecha. **Abrir sesión guardada** conecta una existente o crea una guardada en la app.
 4. Cambiar de proyecto no cambia ni reinicia los agentes. Al cambiar a **Sesiones**, la terminal se desconecta, pero la sesión seleccionada se reconecta al regresar. Cerrar la app tampoco detiene los agentes en tmux.
 
+#### Sesiones que siguen corriendo
+
+Borrar una sesión de la lista no cierra su tmux, a menos que lo pidas: si está corriendo, Muxboard pregunta si quieres terminarla o dejarla viva. Las que siguen vivas sin estar guardadas aparecen en **Sesiones → Corriendo sin guardar**, con **Terminar…** (pide confirmación). En el selector del Espacio de trabajo los grids se agrupan en *Guardadas*, *Corriendo sin guardar* y *Otras sesiones de tmux* (las que no creó Muxboard; esas nunca se tocan).
+
 #### Worktrees por proyecto
 
 La flecha junto a cada proyecto despliega sus worktrees. Sirve para cualquier proyecto:

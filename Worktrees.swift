@@ -325,6 +325,30 @@ enum Worktrees {
         }
     }
 
+    /// Carpetas donde se puede poner un agente dentro de un proyecto: el proyecto, sus tareas
+    /// y todos sus worktrees (los de una tarea indican a cuál pertenecen). Para «Añadir agente».
+    static func agentFolders(project: String, tree: ProjectTree?) -> [(path: String, label: String)] {
+        var result: [(path: String, label: String)] = [(project, URL(fileURLWithPath: project).lastPathComponent)]
+        guard let tree else { return result }
+        let root = root(of: project) + "/"
+        for task in tree.tasks {
+            let repos = task.members.map { URL(fileURLWithPath: $0).lastPathComponent }.joined(separator: ", ")
+            result.append((task.path, "   Tarea \(task.name)  (\(repos))"))
+        }
+        for repo in tree.repos {
+            for worktree in repo.extra {
+                let task = worktree.path.hasPrefix(root)
+                    ? worktree.path.dropFirst(root.count).split(separator: "/").first.map(String.init) : nil
+                if tree.kind == .repo {
+                    result.append((worktree.path, "   \(worktree.label)"))
+                } else {
+                    result.append((worktree.path, "   \(repo.name) · \(worktree.label)" + (task.map { "  (tarea \($0))" } ?? "")))
+                }
+            }
+        }
+        return result
+    }
+
     // MARK: - Crear y borrar
 
     /// Crea un worktree en `folder`. Usa la rama si ya existe (local o en origin); si no,
