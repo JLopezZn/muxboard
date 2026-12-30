@@ -15,20 +15,13 @@ struct WorkspaceFilePanel<Content: View>: View {
                     Spacer(minLength: 0)
                     Text("Solo lectura").font(.caption).foregroundStyle(.secondary)
                 }
-                Button { collapsed.toggle() } label: {
-                    HStack(spacing: 3) {
-                        if collapsed {
-                            Image(systemName: "doc.text")
-                        }
-                        Image(systemName: collapsed ? "chevron.right" : "chevron.left")
-                    }
-                    .font(.system(size: 11))
-                    .frame(width: collapsed ? 30 : 20, height: 20)
+                NativeButton(title: collapsed ? "Mostrar visor de archivos" : "Ocultar visor de archivos",
+                             symbols: collapsed ? ["doc.text", "chevron.right"] : ["chevron.left"],
+                             small: true,
+                             help: collapsed ? "Mostrar visor de archivos" : "Ocultar visor de archivos") {
+                    collapsed.toggle()
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .help(collapsed ? "Mostrar visor de archivos" : "Ocultar visor de archivos")
-                .accessibilityLabel(collapsed ? "Mostrar visor de archivos" : "Ocultar visor de archivos")
+                .frame(width: collapsed ? 42 : 30, height: 22)
             }
             .padding(collapsed ? 0 : 10)
             .frame(maxWidth: .infinity, alignment: collapsed ? .center : .leading)

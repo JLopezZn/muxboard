@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 
 struct LiveAgentControls: View {
     let selected: LivePaneSelection?
@@ -21,12 +22,11 @@ struct LiveAgentControls: View {
                     .fixedSize(horizontal: false, vertical: true)
                 HStack {
                     Spacer()
-                    Button("Cancelar") { confirmation = nil }
-                    Button("Sí, borrar", role: .destructive) {
+                    NativeButton(title: "Cancelar", keyEquivalent: "\u{1b}") { confirmation = nil }
+                    NativeButton(title: "Sí, borrar", destructive: true, enabled: !disabled) {
                         confirmation = nil
                         remove(candidate)
                     }
-                    .disabled(disabled)
                 }
             } else {
                 HStack(spacing: 8) {
@@ -41,10 +41,8 @@ struct LiveAgentControls: View {
                     }
                     Spacer(minLength: 4)
                     if selected != nil {
-                        Button(role: .destructive, action: requestRemoval) {
-                            Label("Borrar agente", systemImage: "trash")
-                        }
-                        .disabled(disabled)
+                        NativeButton(title: "Borrar agente", symbol: "trash", destructive: true,
+                                     enabled: !disabled, action: requestRemoval)
                     }
                 }
                 .frame(height: 26)
@@ -66,5 +64,75 @@ struct LiveAgentControls: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
+    }
+}
+
+/// Botón nativo de AppKit (NSButton). Se ve igual que un Button de SwiftUI, pero es un control
+/// real: recibe el clic aunque la terminal esté al lado y se puede pulsar en las pruebas.
+struct NativeButton: NSViewRepresentable {
+    let title: String
+    var symbol: String? = nil
+    /// Varios símbolos lado a lado, sin texto (botón de solo icono).
+    var symbols: [String] = []
+    var small = false
+    var help: String? = nil
+    var destructive = false
+    var enabled = true
+    var keyEquivalent = ""
+    let action: () -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> NSButton {
+        let button = NSButton(title: title, target: context.coordinator, action: #selector(Coordinator.press))
+        button.bezelStyle = .push
+        button.setContentHuggingPriority(.required, for: .horizontal)
+        button.setContentCompressionResistancePriority(.required, for: .horizontal)
+        return button
+    }
+
+    func updateNSView(_ button: NSButton, context: Context) {
+        context.coordinator.action = action
+        button.controlSize = small ? .small : .regular
+        if symbols.isEmpty {
+            button.title = title
+            button.image = symbol.flatMap { NSImage(systemSymbolName: $0, accessibilityDescription: nil) }
+            button.imagePosition = symbol == nil ? .noImage : .imageLeading
+        } else {
+            button.title = ""
+            button.image = Self.combined(symbols, pointSize: small ? 10 : 12)
+            button.imagePosition = .imageOnly
+        }
+        button.toolTip = help
+        button.hasDestructiveAction = destructive
+        button.contentTintColor = destructive ? .systemRed : nil
+        button.isEnabled = enabled
+        button.keyEquivalent = keyEquivalent
+        button.setAccessibilityLabel(title)
+    }
+
+    /// Une varios símbolos en una sola imagen de plantilla (se adapta al tema claro u oscuro).
+    static func combined(_ names: [String], pointSize: CGFloat) -> NSImage? {
+        let config = NSImage.SymbolConfiguration(pointSize: pointSize, weight: .regular)
+        let images = names.compactMap { NSImage(systemSymbolName: $0, accessibilityDescription: nil)?.withSymbolConfiguration(config) }
+        guard images.count > 1 else { return images.first }
+        let gap: CGFloat = 3
+        let size = NSSize(width: images.map(\.size.width).reduce(0, +) + gap * CGFloat(images.count - 1),
+                          height: images.map(\.size.height).max() ?? 0)
+        let result = NSImage(size: size, flipped: false) { _ in
+            var x: CGFloat = 0
+            for image in images {
+                image.draw(in: NSRect(x: x, y: (size.height - image.size.height) / 2, width: image.size.width, height: image.size.height))
+                x += image.size.width + gap
+            }
+            return true
+        }
+        result.isTemplate = true
+        return result
+    }
+
+    final class Coordinator: NSObject {
+        var action: () -> Void = {}
+        @objc func press() { action() }
     }
 }
