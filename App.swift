@@ -484,12 +484,21 @@ struct ContentView: View {
     private let timer = Timer.publish(every: 3, on: .main, in: .common).autoconnect()
 
     var body: some View {
-        NavigationSplitView {
-            sidebar.navigationSplitViewColumnWidth(min: 180, ideal: 210)
-        } detail: {
-            if let i = store.index {
-                detail($store.drafts[i])
+        // Sin NavigationSplitView: ese contenedor agrega su propia barra a la ventana
+        // (botón de barra lateral y otro título) encima de la barra de Muxboard.
+        HStack(spacing: 0) {
+            sidebar
+                .listStyle(.sidebar)
+                .frame(width: 210)
+            Divider()
+            Group {
+                if let i = store.index {
+                    detail($store.drafts[i])
+                } else {
+                    Color.clear
+                }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .onReceive(timer) { _ in store.refreshRunning() }
         .alert("Muxboard", isPresented: Binding(get: { store.message != nil }, set: { if !$0 { store.message = nil } })) {
