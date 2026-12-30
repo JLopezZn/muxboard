@@ -29,6 +29,19 @@ Abre Muxboard desde el escritorio. En **Espacio de trabajo**:
 3. En **Selecciona un grid**, elige una sesión tmux activa para verla y usarla a la derecha. **Abrir sesión guardada** conecta una existente o crea una guardada en la app.
 4. Cambiar de proyecto no cambia ni reinicia los agentes. Al cambiar a **Sesiones**, la terminal se desconecta, pero la sesión seleccionada se reconecta al regresar. Cerrar la app tampoco detiene los agentes en tmux.
 
+#### Worktrees por proyecto
+
+La flecha junto a cada proyecto despliega sus worktrees. Sirve para cualquier proyecto:
+
+- **Proyecto que es un repo:** muestra su rama principal y sus worktrees. **Nuevo worktree…** pide el nombre de la rama (se usa si ya existe; si no, se crea desde la rama actual) y lo crea en `<proyecto>.worktrees/<rama>`, junto al proyecto.
+- **Carpeta con varios repos:** muestra **Tareas** y **Repos**. **Nueva tarea…** crea la misma rama en los repos que marques, todos juntos en `<proyecto>.worktrees/<rama>/<repo>`; un agente en esa carpeta trabaja en todos sin tocar `main`. El **+** de un repo crea una tarea solo con ese repo. Si un repo falla, no se deja nada a medias.
+
+**Crear desde:** por defecto la rama nueva sale de `develop` (o `main` si el repo no tiene develop), no de la rama en la que esté el repo. También puedes elegir «Rama actual de cada repo» u «Otra rama…». Antes de crear se hace `git fetch` de `origin` y se usa `origin/<rama>` si existe, para salir de lo más reciente; si no hay red, se usa la copia local y te avisa. La rama nueva no sigue a develop, así que `git pull` no te trae develop por accidente. Si la rama que escribes ya existe (local o en origin), se usa tal cual.
+
+**Al día con origin, como en VS Code:** cada repo y worktree que sigue a una rama remota muestra la ruedita de sincronizar con **N↓** (commits por bajar) y **M↑** (commits sin subir). La app hace `git fetch` sola cada 3 minutos. Haz clic en la ruedita: si hay algo por bajar hace pull; si no, busca cambios en origin en ese momento. Gira mientras trabaja. El pull solo avanza si no hace falta merge; si la rama local y la remota se separaron, o el pull chocaría con cambios sin commit, se niega y te explica por qué. Si hay un agente trabajando en esa carpeta te pide confirmación. En una tarea, ↓N suma sus repos y el pull se hace en todos.
+
+Haz clic en un worktree o tarea para ver sus archivos y cambios, o arrástralo a un cuadro del grid para asignarle un agente. **●&nbsp;N** indica archivos con cambios sin commit y el icono verde de terminal que hay un agente trabajando ahí. Con clic derecho: abrir en VS Code, mostrar en Finder o borrar. Borrar se niega si hay cambios sin commit o un agente en esa carpeta, y siempre conserva la rama y sus commits.
+
 La flecha del visor de archivos lo reduce a una barra estrecha para dejar más espacio al grid; usa la flecha opuesta para volver a abrirlo. Al seleccionar un archivo o cambio, el visor se abre automáticamente.
 
 Con un grid activo, pulsa **Añadir agente** y elige su nombre, proyecto y comando. Se abre un panel nuevo sin reiniciar los anteriores. Si la sesión está guardada en Muxboard, el agente se agrega también a su configuración; en sesiones tmux externas el cambio solo queda en la sesión activa.

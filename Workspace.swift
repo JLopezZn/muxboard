@@ -28,6 +28,21 @@ final class WorkspaceModel: ObservableObject {
     @Published var browseChanges = false
     @Published var viewerCollapsed = false
     @Published var builderID: UUID?
+    // Worktrees por proyecto (lista desplegable)
+    @Published var expandedProjects: Set<String> = Set(UserDefaults.standard.stringArray(forKey: "expandedProjects") ?? [])
+    @Published var trees: [String: ProjectTree] = [:]
+    @Published var expandedRepos: Set<String> = Set(UserDefaults.standard.stringArray(forKey: "expandedRepos") ?? [])
+    @Published var pendingByPath: [String: Int] = [:]
+    @Published var agentPaths: [String] = []
+    @Published var worktreeSheet: WorktreeSheetRequest?
+    @Published var worktreeRemoval: WorktreeRemoval?
+    @Published var worktreeNotice: String?
+    @Published var syncByPath: [String: SyncState] = [:]
+    @Published var pulling: Set<String> = []
+    @Published var pullConfirmation: String?
+    var lastRemoteFetch = Date.distantPast
+    @Published var remoteFetching = false
+    var treeRefreshing = false
     private var revision = 0
     private var contentRevision = 0
     private var searchTask: Task<Void, Never>?
@@ -196,6 +211,7 @@ struct WorkspaceView: View {
         }
         .onAppear {
             model.refreshSessions(tmux: store.tmuxPath)
+            model.refreshTrees(tmux: store.tmuxPath)
             if model.folders.isEmpty, let first = store.recentFolders.first {
                 model.addFolder(first)
             } else if model.selectedFolder == nil, let first = model.folders.first {
@@ -204,18 +220,47 @@ struct WorkspaceView: View {
         }
         .onReceive(timer) { _ in
             model.refreshSessions(tmux: store.tmuxPath)
+            model.refreshTrees(tmux: store.tmuxPath)
             model.refreshChanges()
         }
         .alert("Muxboard", isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })) {
             Button("OK") { model.error = nil }
         } message: { Text(model.error ?? "") }
+        .sheet(item: $model.worktreeSheet) { request in
+            NewWorktreeSheet(request: request,
+                             cancel: { model.worktreeSheet = nil },
+                             create: { branch, repos, base, finish in
+                                 model.create(request, branch: branch, repos: repos, base: base, tmux: store.tmuxPath) { error in
+                                     finish(error)
+                                     if error == nil { model.worktreeSheet = nil }
+                                 }
+                             })
+        }
+        .alert(model.worktreeRemoval?.title ?? "", isPresented: Binding(get: { model.worktreeRemoval != nil },
+                                                                         set: { if !$0 { model.worktreeRemoval = nil } }),
+               presenting: model.worktreeRemoval) { removal in
+            Button("Cancelar", role: .cancel) { model.worktreeRemoval = nil }
+            Button("Borrar", role: .destructive) { model.confirm(removal, tmux: store.tmuxPath) }
+        } message: { removal in Text(removal.message) }
+        .alert("Creado con la copia local", isPresented: Binding(get: { model.worktreeNotice != nil },
+                                                                 set: { if !$0 { model.worktreeNotice = nil } })) {
+            Button("OK") { model.worktreeNotice = nil }
+        } message: { Text(model.worktreeNotice ?? "") }
+        .alert("Hay un agente trabajando ahí", isPresented: Binding(get: { model.pullConfirmation != nil },
+                                                                    set: { if !$0 { model.pullConfirmation = nil } }),
+               presenting: model.pullConfirmation) { path in
+            Button("Cancelar", role: .cancel) { model.pullConfirmation = nil }
+            Button("Hacer pull") { model.pull(path, tmux: store.tmuxPath, confirmed: true) }
+        } message: { path in
+            Text("El pull cambiará archivos en \(path) mientras el agente trabaja. ¿Hacer pull de todos modos?")
+        }
         .sheet(item: $liveAgentTarget, onDismiss: {
             if let queued = queuedLiveAgent {
                 queuedLiveAgent = nil
                 addLiveAgent(queued.pane, sessionName: queued.sessionName)
             }
         }) { target in
-            LiveAgentSheet(sessionName: target.sessionName, projects: model.folders,
+            LiveAgentSheet(sessionName: target.sessionName, projects: model.folders + model.worktreeFolders,
                            initialFolder: model.selectedFolder, commands: store.commands,
                            cancel: { liveAgentTarget = nil },
                            add: { pane in
@@ -237,7 +282,18 @@ struct WorkspaceView: View {
             }.padding(10)
             List {
                 ForEach(model.folders, id: \.self) { folder in
+                  VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 4) {
+                        Button { model.toggleExpanded(folder, tmux: store.tmuxPath) } label: {
+                            Image(systemName: model.expandedProjects.contains(folder) ? "chevron.down" : "chevron.right")
+                                .font(.system(size: 9, weight: .semibold))
+                                .frame(width: 12, height: 20)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.secondary)
+                        .help(model.expandedProjects.contains(folder) ? "Ocultar worktrees" : "Mostrar worktrees")
+                        .accessibilityLabel("Worktrees de \(URL(fileURLWithPath: folder).lastPathComponent)")
                         Label(URL(fileURLWithPath: folder).lastPathComponent, systemImage: "folder")
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .overlay {
@@ -262,9 +318,14 @@ struct WorkspaceView: View {
                     .background(model.selectedFolder == folder ? Color.accentColor.opacity(0.2) : .clear)
                     .cornerRadius(4)
                     .contextMenu { Button("Quitar de la lista") { model.removeFolder(folder) } }
+                    if model.expandedProjects.contains(folder) {
+                        ProjectWorktrees(model: model, folder: folder, tmux: store.tmuxPath)
+                    }
+                  }
                 }
             }
-            .frame(minHeight: 75, idealHeight: 130, maxHeight: 200)
+            .frame(minHeight: 75, idealHeight: model.expandedProjects.isEmpty ? 130 : 320,
+                   maxHeight: model.expandedProjects.isEmpty ? 200 : 520)
             Divider()
             HStack {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)

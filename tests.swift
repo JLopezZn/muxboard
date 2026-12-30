@@ -191,6 +191,232 @@ struct Tests {
         window.close()
     }
 
+    static func testWorktrees() throws {
+        // Repos de prueba en una carpeta temporal; nunca toca repos reales ni la config global de git.
+        let base = URL(fileURLWithPath: Worktrees.real(FileManager.default.temporaryDirectory.path))
+            .appendingPathComponent("muxboard-wt-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: base) }
+        for (key, value) in ["GIT_AUTHOR_NAME": "Prueba", "GIT_AUTHOR_EMAIL": "prueba@example.com",
+                             "GIT_COMMITTER_NAME": "Prueba", "GIT_COMMITTER_EMAIL": "prueba@example.com",
+                             "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"] {
+            setenv(key, value, 1)
+        }
+        func makeRepo(_ path: String) throws {
+            try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
+            try Worktrees.git(path, ["init", "-q", "-b", "main"])
+            try "hola\n".write(toFile: (path as NSString).appendingPathComponent("README.md"), atomically: true, encoding: .utf8)
+            try Worktrees.git(path, ["add", "."])
+            try Worktrees.git(path, ["commit", "-q", "-m", "inicio"])
+        }
+        let fm = FileManager.default
+
+        // Nombres de carpeta y validación de ramas
+        check(Worktrees.slug("feat/login") == "feat-login" && Worktrees.slug("fix/ñandú  pagos") == "fix-ñandú-pagos"
+              && Worktrees.slug("/x//y/") == "x-y", "convierte ramas en nombres de carpeta")
+
+        // Proyecto que es un solo repo
+        let single = base.appendingPathComponent("mi app").path
+        try makeRepo(single)
+        var tree = Worktrees.tree(of: single)
+        check(tree.kind == .repo && tree.repos.count == 1 && tree.repos[0].worktrees.count == 1 &&
+              tree.repos[0].main?.branch == "main" && tree.repos[0].main?.isMain == true,
+              "detecta un proyecto que es un repo con su rama principal")
+        check((try? Worktrees.create(repo: single, branch: "mala..rama")) == nil, "rechaza ramas inválidas")
+        check((try? Worktrees.create(repo: single, branch: "  ")) == nil, "rechaza ramas vacías")
+        let login = try Worktrees.create(repo: single, branch: "feat/login")
+        check(login == base.appendingPathComponent("mi app.worktrees/feat-login").path && fm.fileExists(atPath: login + "/README.md"),
+              "crea el worktree junto al proyecto, en <proyecto>.worktrees/<rama>")
+        tree = Worktrees.tree(of: single)
+        check(tree.repos[0].extra.map(\.branch) == ["feat/login"] && tree.repos[0].extra[0].path == login,
+              "lista el worktree nuevo con su rama: \(tree.repos[0].worktrees) vs \(login)")
+        check(!fm.fileExists(atPath: single + "/feat-login"), "no ensucia la carpeta del proyecto")
+        check((try? Worktrees.create(repo: single, branch: "feat/login")) == nil, "no crea dos veces la misma carpeta")
+        // Rama existente: se reutiliza
+        try Worktrees.git(single, ["branch", "fix/viejo"])
+        let old = try Worktrees.create(repo: single, branch: "fix/viejo")
+        check(Worktrees.list(single).contains { $0.path == old && $0.branch == "fix/viejo" }, "reutiliza una rama que ya existe")
+
+        // Borrar: se niega con cambios sin commit y conserva la rama
+        try "trabajo\n".write(toFile: login + "/nuevo.txt", atomically: true, encoding: .utf8)
+        check(Worktrees.pendingChanges(login) == 1, "cuenta archivos con cambios sin commit")
+        check((try? Worktrees.remove(worktree: login)) == nil && fm.fileExists(atPath: login + "/nuevo.txt"),
+              "no borra un worktree con cambios sin commit")
+        check((try? Worktrees.remove(worktree: single)) == nil && fm.fileExists(atPath: single + "/README.md"),
+              "nunca borra el checkout principal")
+        try Worktrees.git(login, ["add", "."])
+        try Worktrees.git(login, ["commit", "-q", "-m", "trabajo"])
+        try Worktrees.remove(worktree: login)
+        check(!fm.fileExists(atPath: login) && (try? Worktrees.git(single, ["rev-parse", "--verify", "feat/login"])) != nil,
+              "borra el worktree limpio y conserva su rama")
+        try Worktrees.remove(worktree: old)
+        check(!fm.fileExists(atPath: base.appendingPathComponent("mi app.worktrees").path),
+              "quita la carpeta .worktrees cuando queda vacía")
+
+        // Carpeta con varios repos (como un workspace)
+        let workspace = base.appendingPathComponent("espacio").path
+        for name in ["api", "web", "docs"] { try makeRepo(workspace + "/" + name) }
+        try fm.createDirectory(atPath: workspace + "/notas", withIntermediateDirectories: true)
+        try fm.createDirectory(atPath: workspace + "/.oculto/.git", withIntermediateDirectories: true)
+        tree = Worktrees.tree(of: workspace)
+        check(tree.kind == .multiRepo && tree.repos.map(\.name) == ["api", "docs", "web"] && tree.tasks.isEmpty,
+              "detecta los repos de una carpeta con varios repos: \(tree.repos.map(\.name))")
+        check(Worktrees.tree(of: workspace + "/notas") == .empty, "una carpeta sin repos no muestra worktrees")
+
+        let task = try Worktrees.createTask(project: workspace, branch: "feat/pagos",
+                                            repos: [workspace + "/api", workspace + "/web"])
+        check(task == base.appendingPathComponent("espacio.worktrees/feat-pagos").path &&
+              fm.fileExists(atPath: task + "/api/README.md") && fm.fileExists(atPath: task + "/web/README.md") &&
+              !fm.fileExists(atPath: task + "/docs"),
+              "la tarea tiene un worktree de cada repo elegido, en una sola carpeta")
+        check(Worktrees.list(workspace + "/api").contains { $0.path == task + "/api" && $0.branch == "feat/pagos" } &&
+              Worktrees.list(workspace + "/web").contains { $0.path == task + "/web" && $0.branch == "feat/pagos" },
+              "todos los repos de la tarea quedan en la misma rama")
+        tree = Worktrees.tree(of: workspace)
+        check(tree.tasks.count == 1 && tree.tasks[0].name == "feat-pagos" && tree.tasks[0].members == [task + "/api", task + "/web"],
+              "lista la tarea con sus repos")
+        check(Worktrees.tree(of: workspace).repos.map(\.name) == ["api", "docs", "web"],
+              "la carpeta de tareas no aparece como repo")
+        // Una tarea con un solo repo también sirve para trabajar en uno de los repos del workspace.
+        let solo = try Worktrees.createTask(project: workspace, branch: "docs/guia", repos: [workspace + "/docs"])
+        check(fm.fileExists(atPath: solo + "/docs/README.md"), "una tarea puede tener un solo repo")
+        check((try? Worktrees.createTask(project: workspace, branch: "feat/pagos", repos: [workspace + "/docs"])) == nil,
+              "no repite una tarea con el mismo nombre")
+
+        // Si un repo falla, no deja nada a medias
+        try Worktrees.git(workspace + "/web", ["checkout", "-q", "-b", "ocupada"])
+        try Worktrees.git(workspace + "/web", ["checkout", "-q", "main"])
+        let busy = try Worktrees.create(repo: workspace + "/web", branch: "ocupada")
+        do {
+            _ = try Worktrees.createTask(project: workspace, branch: "ocupada", repos: [workspace + "/api", workspace + "/web"])
+            check(false, "debería fallar cuando la rama ya está en uso")
+        } catch {
+            check(!fm.fileExists(atPath: base.appendingPathComponent("espacio.worktrees/ocupada").path) &&
+                  !Worktrees.list(workspace + "/api").contains { $0.branch == "ocupada" } &&
+                  (try? Worktrees.git(workspace + "/api", ["rev-parse", "--verify", "--quiet", "refs/heads/ocupada"])) == nil,
+                  "si un repo falla, deshace los worktrees y ramas que creó")
+            check(error.localizedDescription.contains("web"), "explica qué repo falló: \(error.localizedDescription)")
+        }
+        try Worktrees.remove(worktree: busy)
+
+        // Borrar tarea: todo o nada
+        try "pendiente\n".write(toFile: task + "/web/pendiente.txt", atomically: true, encoding: .utf8)
+        check((try? Worktrees.removeTask(tree.tasks[0])) == nil && fm.fileExists(atPath: task + "/api/README.md"),
+              "no borra nada de una tarea si un repo tiene cambios sin commit")
+        try fm.removeItem(atPath: task + "/web/pendiente.txt")
+        try Worktrees.removeTask(tree.tasks[0])
+        check(!fm.fileExists(atPath: task) && Worktrees.list(workspace + "/api").count == 1 &&
+              Worktrees.list(workspace + "/web").count == 1,
+              "borra la tarea completa cuando está limpia")
+        check((try? Worktrees.git(workspace + "/api", ["rev-parse", "--verify", "feat/pagos"])) != nil,
+              "conserva las ramas de la tarea borrada")
+        // Borrar un solo repo de una tarea: el resto sigue; al quitar el último, la tarea desaparece.
+        let both = try Worktrees.createTask(project: workspace, branch: "feat/dos", repos: [workspace + "/api", workspace + "/web"])
+        try Worktrees.remove(worktree: both + "/web")
+        check(Worktrees.tasks(of: workspace).first { $0.path == both }?.members == [both + "/api"] &&
+              fm.fileExists(atPath: both + "/api/README.md"),
+              "borrar un repo de una tarea conserva el resto de la tarea")
+        try Worktrees.remove(worktree: both + "/api")
+        check(!fm.fileExists(atPath: both) && !Worktrees.tasks(of: workspace).contains { $0.path == both },
+              "al borrar el último repo de una tarea se quita su carpeta")
+        try Worktrees.removeTask(Worktrees.tasks(of: workspace)[0])
+        check(!fm.fileExists(atPath: Worktrees.root(of: workspace)), "quita la carpeta de tareas cuando queda vacía")
+
+        // Rama base («Crear desde») y git fetch, con un origin local (repo bare).
+        func head(_ path: String, _ ref: String = "HEAD") throws -> String {
+            try Worktrees.git(path, ["rev-parse", ref]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        func commit(_ path: String, _ file: String) throws {
+            try "x\n".write(toFile: (path as NSString).appendingPathComponent(file), atomically: true, encoding: .utf8)
+            try Worktrees.git(path, ["add", "."])
+            try Worktrees.git(path, ["commit", "-q", "-m", file])
+        }
+        let remotes = base.appendingPathComponent("remotos").path
+        let multi = base.appendingPathComponent("multi").path
+        let other = base.appendingPathComponent("otro-clon").path
+        for name in ["back", "front"] {
+            let seed = remotes + "/" + name + "-semilla"
+            try makeRepo(seed)
+            try Worktrees.git(seed, ["branch", "develop"])
+            try Worktrees.git(remotes, ["clone", "-q", "--bare", seed, name + ".git"])
+            try Worktrees.git(base.path, ["clone", "-q", remotes + "/" + name + ".git", multi + "/" + name])
+        }
+        // back tiene develop local en el clon; front solo en origin. Ninguno está parado en develop.
+        try Worktrees.git(multi + "/back", ["branch", "develop", "origin/develop"])
+        try Worktrees.git(multi + "/back", ["checkout", "-q", "-b", "feature/v3"])
+        try commit(multi + "/back", "v3.txt")
+        // Alguien sube un commit nuevo a develop de back después de clonar.
+        try Worktrees.git(base.path, ["clone", "-q", remotes + "/back.git", other])
+        try Worktrees.git(other, ["checkout", "-q", "develop"])
+        try commit(other, "nuevo.txt")
+        try Worktrees.git(other, ["push", "-q", "origin", "develop"])
+        let newest = try head(other)
+        check(try head(multi + "/back", "origin/develop") != newest, "antes del fetch el clon no tiene el commit nuevo")
+        check(Worktrees.fetch([multi + "/back", multi + "/front"]).isEmpty, "git fetch de origin sin errores")
+        check(try head(multi + "/back", "origin/develop") == newest, "git fetch trae lo último de origin")
+        check(Worktrees.fetch([single]).isEmpty, "un repo sin origin no da aviso al hacer fetch")
+        check(Worktrees.describeStart(branch: "x", base: .standard, known: ["develop", "main"], current: "feature/v3") == "desde develop" &&
+              Worktrees.describeStart(branch: "x", base: .standard, known: ["main"], current: "feature/v3") == "desde main" &&
+              Worktrees.describeStart(branch: "develop", base: .standard, known: ["develop"], current: nil).contains("ya existe") &&
+              Worktrees.describeStart(branch: "x", base: .named("release"), known: ["main"], current: nil).hasPrefix("⚠︎"),
+              "describe de qué rama saldría cada repo")
+        let pay = try Worktrees.createTask(project: multi, branch: "feat/cobros", repos: [multi + "/back", multi + "/front"], base: .standard)
+        check(try head(pay + "/back") == newest && head(pay + "/front") == head(multi + "/front", "origin/develop"),
+              "por defecto la rama sale de origin/develop actualizado, no de la rama actual")
+        check(((try? Worktrees.git(pay + "/back", ["rev-parse", "--abbrev-ref", "@{upstream}"])) ?? nil) == nil,
+              "la rama nueva no sigue a develop (git pull no trae develop por accidente)")
+        let current = try Worktrees.createTask(project: multi, branch: "feat/actual", repos: [multi + "/back"], base: .current)
+        check(fm.fileExists(atPath: current + "/back/v3.txt"), "«Rama actual» sale de la rama en la que está el repo")
+        check((try? Worktrees.createTask(project: multi, branch: "feat/nada", repos: [multi + "/back", multi + "/front"],
+                                         base: .named("release/9"))) == nil &&
+              !fm.fileExists(atPath: Worktrees.root(of: multi) + "/feat-nada") &&
+              (try? Worktrees.git(multi + "/back", ["show-ref", "--verify", "--quiet", "refs/heads/feat/nada"])) == nil,
+              "una rama base que no existe se rechaza sin crear nada")
+        let named = try Worktrees.create(repo: multi + "/front", branch: "fix/main", base: .named("main"))
+        check(try head(named) == head(multi + "/front", "origin/main"), "«Otra rama» sale de la rama elegida")
+        // Una rama que ya existe en origin se usa tal cual, siguiendo a origin.
+        try Worktrees.git(other, ["checkout", "-q", "-b", "feat/remota"])
+        try commit(other, "remota.txt")
+        try Worktrees.git(other, ["push", "-q", "origin", "feat/remota"])
+        _ = Worktrees.fetch([multi + "/back"])
+        let remote = try Worktrees.createTask(project: multi, branch: "feat/remota", repos: [multi + "/back"], base: .standard)
+        check(fm.fileExists(atPath: remote + "/back/remota.txt"), "si la rama ya existe en origin, la usa en lugar de crear otra")
+
+        // ↓N ↑M y pull seguro (solo fast-forward).
+        let front = multi + "/front"
+        check(Worktrees.sync(front) == SyncState(upstream: "origin/main", ahead: 0, behind: 0), "una rama al día muestra 0 por bajar y 0 por subir")
+        check(Worktrees.sync(pay + "/back") == nil, "una rama sin remoto no muestra ↓↑")
+        let pusher = base.appendingPathComponent("front-otro").path
+        try Worktrees.git(base.path, ["clone", "-q", remotes + "/front.git", pusher])
+        try commit(pusher, "uno.txt"); try commit(pusher, "dos.txt")
+        try "remoto\n".write(toFile: pusher + "/README.md", atomically: true, encoding: .utf8)
+        try Worktrees.git(pusher, ["commit", "-q", "-am", "readme"])
+        try Worktrees.git(pusher, ["push", "-q", "origin", "main"])
+        check(Worktrees.sync(front)?.behind == 0, "sin fetch todavía no sabe que hay commits nuevos")
+        _ = Worktrees.fetch([front])
+        check(Worktrees.sync(front) == SyncState(upstream: "origin/main", ahead: 0, behind: 3), "después del fetch muestra ↓3")
+        try "local\n".write(toFile: front + "/README.md", atomically: true, encoding: .utf8)
+        check((try? Worktrees.pull(front)) == nil && Worktrees.sync(front)?.behind == 3,
+              "el pull no se hace si choca con un cambio sin commit, y no pierde nada")
+        check((try? String(contentsOfFile: front + "/README.md", encoding: .utf8)) == "local\n", "conserva el cambio sin commit")
+        try Worktrees.git(front, ["checkout", "--", "README.md"])
+        try "nota\n".write(toFile: front + "/nota.txt", atomically: true, encoding: .utf8)
+        try Worktrees.pull(front)
+        check(Worktrees.sync(front) == SyncState(upstream: "origin/main", ahead: 0, behind: 0) &&
+              fm.fileExists(atPath: front + "/dos.txt") && fm.fileExists(atPath: front + "/nota.txt"),
+              "el pull baja los commits y respeta archivos sin commit que no chocan")
+        try commit(front, "mio.txt")
+        check(Worktrees.sync(front) == SyncState(upstream: "origin/main", ahead: 1, behind: 0), "un commit local sin subir muestra ↑1")
+        try commit(pusher, "tres.txt")
+        try Worktrees.git(pusher, ["push", "-q", "origin", "main"])
+        let before = try head(front)
+        var diverged = ""
+        do { try Worktrees.pull(front) } catch { diverged = error.localizedDescription }
+        let after = try head(front)
+        check(diverged.contains("se separaron") && after == before && Worktrees.sync(front)?.behind == 1,
+              "si la rama local y la remota se separaron no hace merge y lo explica")
+        check((try? Worktrees.pull(pay + "/back")) == nil, "no hace pull en una rama sin remoto")
+    }
+
     static func testFilePanel() {
         let application = NSApplication.shared
         application.setActivationPolicy(.prohibited)
@@ -314,6 +540,11 @@ struct Tests {
     static func main() throws {
         if CommandLine.arguments.dropFirst().first == "--appearance" {
             testAppearance()
+            print("OK")
+            return
+        }
+        if CommandLine.arguments.dropFirst().first == "--worktrees" {
+            try testWorktrees()
             print("OK")
             return
         }
@@ -860,6 +1091,7 @@ struct Tests {
         testAppearance()
         testFilePanel()
         try testIdleIndicators(root: root, socket: socket)
+        try testWorktrees()
         print("OK")
     }
 }

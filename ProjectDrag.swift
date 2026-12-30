@@ -5,6 +5,8 @@ struct ProjectDragSource: NSViewRepresentable {
     let url: URL
     let select: () -> Void
     let remove: () -> Void
+    /// Menú contextual propio; si está vacío se ofrece «Quitar de la lista».
+    var menu: [(title: String, action: () -> Void)] = []
 
     func makeNSView(context: Context) -> ProjectDragView {
         ProjectDragView()
@@ -14,6 +16,7 @@ struct ProjectDragSource: NSViewRepresentable {
         view.projectURL = url
         view.selectProject = select
         view.removeProject = remove
+        view.menuActions = menu
         view.toolTip = url.path
         view.setAccessibilityLabel(url.lastPathComponent)
     }
@@ -23,6 +26,7 @@ class ProjectDragView: NSView, NSDraggingSource {
     var projectURL = URL(fileURLWithPath: "/")
     var selectProject: () -> Void = {}
     var removeProject: () -> Void = {}
+    var menuActions: [(title: String, action: () -> Void)] = []
     private var startPoint: NSPoint?
     private var didStartDrag = false
 
@@ -77,12 +81,24 @@ class ProjectDragView: NSView, NSDraggingSource {
 
     override func menu(for event: NSEvent) -> NSMenu? {
         let menu = NSMenu()
-        let item = menu.addItem(withTitle: "Quitar de la lista", action: #selector(removeFromList), keyEquivalent: "")
-        item.target = self
+        if menuActions.isEmpty {
+            let item = menu.addItem(withTitle: "Quitar de la lista", action: #selector(removeFromList), keyEquivalent: "")
+            item.target = self
+        } else {
+            for (index, entry) in menuActions.enumerated() {
+                let item = menu.addItem(withTitle: entry.title, action: #selector(runMenuAction(_:)), keyEquivalent: "")
+                item.tag = index
+                item.target = self
+            }
+        }
         return menu
     }
 
     @objc private func removeFromList() { removeProject() }
+    @objc private func runMenuAction(_ item: NSMenuItem) {
+        guard menuActions.indices.contains(item.tag) else { return }
+        menuActions[item.tag].action()
+    }
 
     override func isAccessibilityElement() -> Bool { true }
     override func accessibilityRole() -> NSAccessibility.Role? { .button }
