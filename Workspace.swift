@@ -214,6 +214,12 @@ struct WorkspaceView: View {
             terminal.frame(minWidth: 330, idealWidth: 550)
         }
         .onAppear {
+            ShellPanel.shared.folder = { [weak model, tmux = store.tmuxPath] in
+                guard let model else { return nil }
+                if let tmux, !model.selectedSession.isEmpty,
+                   let path = ShellPanel.currentPath(tmux: tmux, session: model.selectedSession) { return path }
+                return model.selectedFolder
+            }
             model.refreshSessions(tmux: store.tmuxPath)
             model.refreshTrees(tmux: store.tmuxPath)
             if model.folders.isEmpty, let first = store.recentFolders.first {
@@ -533,6 +539,7 @@ struct WorkspaceView: View {
                 addAgentButton
                 arrangeMenu
                 savedSessionsMenu
+                shellButton
             }
             .fixedSize(horizontal: true, vertical: false)
             VStack(alignment: .leading, spacing: 8) {
@@ -543,9 +550,16 @@ struct WorkspaceView: View {
                 HStack(spacing: 12) {
                     arrangeMenu
                     savedSessionsMenu
+                    shellButton
                 }
             }
         }
+    }
+
+    private var shellButton: some View {
+        Button { ShellPanel.shared.toggle() } label: { Label("Terminal", systemImage: "terminal") }
+            .disabled(store.tmuxPath == nil)
+            .help("Terminal flotante para pegar comandos (⌘J)")
     }
 
     private var newSessionButton: some View {
@@ -1076,6 +1090,9 @@ final class GridTerminal: TerminalView, TerminalViewDelegate, LocalProcessDelega
     private var mouseMonitor: Any?
     private var wheelMonitor: Any?
     private var lightAppearance: Bool?
+    /// Se llama en el hilo principal cuando termina el cliente de tmux (por ejemplo, con `exit`).
+    var onExit: (() -> Void)?
+    var isRunning: Bool { client?.running == true }
 
     func setLightAppearance(_ light: Bool) {
         guard lightAppearance != light else { return }
@@ -1085,16 +1102,19 @@ final class GridTerminal: TerminalView, TerminalViewDelegate, LocalProcessDelega
 
     func connect(tmux: String, session: String, onError: @escaping (String) -> Void,
                  onSelectionStarted: @escaping () -> Void,
-                 onSelection: @escaping (LivePaneSelection?) -> Void) {
+                 onSelection: @escaping (LivePaneSelection?) -> Void,
+                 attach: [String]? = nil, selectsAgents: Bool = true) {
         tmuxPath = tmux
         sessionName = session
         onDropError = onError
         self.onSelectionStarted = onSelectionStarted
         self.onSelection = onSelection
-        mouseMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
-            guard let self, GridClickRouting.targetsTerminal(event, terminal: self) else { return event }
-            self.selectAgent(at: event.locationInWindow)
-            return event
+        if selectsAgents {
+            mouseMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
+                guard let self, GridClickRouting.targetsTerminal(event, terminal: self) else { return event }
+                self.selectAgent(at: event.locationInWindow)
+                return event
+            }
         }
         wheelMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
             guard let self, GridClickRouting.targetsTerminal(event, terminal: self) else { return event }
@@ -1109,8 +1129,9 @@ final class GridTerminal: TerminalView, TerminalViewDelegate, LocalProcessDelega
         env.removeValue(forKey: "TMUX")
         env["TERM"] = "xterm-256color"
         env["LC_ALL"] = "en_US.UTF-8"
-        process.startProcess(executable: tmux, args: ["-u", "attach-session", "-t", "=\(session):"],
+        process.startProcess(executable: tmux, args: attach ?? ["-u", "attach-session", "-t", "=\(session):"],
                              environment: env.map { "\($0.key)=\($0.value)" })
+        guard selectsAgents else { return }
         let router = TmuxDropRouter(tmux: [tmux])
         dropQueue.async { try? router.enableIdleIndicator(session: session) }
     }
@@ -1225,7 +1246,9 @@ final class GridTerminal: TerminalView, TerminalViewDelegate, LocalProcessDelega
 
     func send(source: TerminalView, data: ArraySlice<UInt8>) { client?.send(data: TerminalReplies.filter(data)) }
     func dataReceived(slice: ArraySlice<UInt8>) { feed(byteArray: slice) }
-    func processTerminated(_ source: LocalProcess, exitCode: Int32?) {}
+    func processTerminated(_ source: LocalProcess, exitCode: Int32?) {
+        DispatchQueue.main.async { [weak self] in self?.onExit?() }
+    }
     func getWindowSize() -> winsize {
         winsize(ws_row: UInt16(clamping: terminal.rows), ws_col: UInt16(clamping: terminal.cols),
                 ws_xpixel: UInt16(clamping: Int(frame.width)), ws_ypixel: UInt16(clamping: Int(frame.height)))

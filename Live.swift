@@ -224,6 +224,9 @@ struct TmuxSessionInfo: Equatable, Hashable {
 }
 
 enum TmuxSessions {
+    /// Sesión de la terminal flotante (⌘J). No es un grid, así que no aparece en el selector.
+    static let shell = "muxboard-shell"
+
     /// Lista las sesiones del servidor. Devuelve [] si tmux no corre o no hay servidor.
     static func list(tmux: [String]) -> [TmuxSessionInfo] {
         let process = Process()
@@ -242,7 +245,7 @@ enum TmuxSessions {
         var order: [String] = []
         for line in String(decoding: data, as: UTF8.self).split(separator: "\n") {
             let fields = line.split(separator: "\t", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
-            guard let name = fields.first, !name.isEmpty else { continue }
+            guard let name = fields.first, !name.isEmpty, name != shell else { continue }
             if panes[name] == nil { order.append(name) }
             panes[name, default: 0] += 1
             if fields.count > 1, !fields[1].isEmpty { marked.insert(name) }

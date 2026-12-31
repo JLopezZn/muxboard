@@ -384,6 +384,11 @@ struct MuxboardApp: App {
             CommandGroup(replacing: .saveItem) {
                 Button("Guardar sesión") { store.save() }.keyboardShortcut("s")
             }
+            CommandGroup(before: .windowArrangement) {
+                Button("Terminal flotante") { ShellPanel.shared.toggle() }.keyboardShortcut("j")
+                    .disabled(store.tmuxPath == nil)
+                Divider()
+            }
             CommandGroup(after: .appInfo) {
                 Button("Buscar actualizaciones…") { UpdateModel.shared.buttonPressed() }
                     .disabled(UpdateModel.shared.source == nil)

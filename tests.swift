@@ -1325,7 +1325,7 @@ struct Tests {
         let tmux = ["tmux", "-L", "muxboard-test-grupos-\(ProcessInfo.processInfo.processIdentifier)", "-f", "/dev/null"]
         defer { _ = shell(tmux + ["kill-server"]) }
         check(TmuxSessions.list(tmux: tmux).isEmpty, "sin servidor tmux no hay sesiones")
-        for name in ["guardada", "huerfana", "mia"] { _ = shell(tmux + ["new-session", "-d", "-s", name]) }
+        for name in ["guardada", "huerfana", "mia", TmuxSessions.shell] { _ = shell(tmux + ["new-session", "-d", "-s", name]) }
         _ = shell(tmux + ["split-window", "-t", "=huerfana:"])
         for target in ["=guardada:", "=huerfana:"] {
             for id in shell(tmux + ["list-panes", "-t", target, "-F", "#{pane_id}"]).1.split(separator: "\n") {
@@ -1336,7 +1336,7 @@ struct Tests {
         check(live == [TmuxSessionInfo(name: "guardada", panes: 1, fromMuxboard: true),
                        TmuxSessionInfo(name: "huerfana", panes: 2, fromMuxboard: true),
                        TmuxSessionInfo(name: "mia", panes: 1, fromMuxboard: false)],
-              "lista las sesiones con sus paneles y si las creó Muxboard: \(live)")
+              "lista las sesiones con sus paneles y si las creó Muxboard, sin la terminal flotante: \(live)")
         let groups = TmuxSessions.group(live, saved: ["guardada", "no-corre"])
         check(groups.saved.map(\.name) == ["guardada"] && groups.unsaved.map(\.name) == ["huerfana"] &&
               groups.others.map(\.name) == ["mia"],
