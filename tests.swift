@@ -1373,6 +1373,14 @@ struct Tests {
         store.remove(store.banks[0].id)
         check(store.banks.count == 1, "siempre queda al menos un banco")
 
+        let first = UUID(), second = UUID()
+        check(BankWindowState.load(first, defaults) == BankWindowState(), "un banco nuevo empieza sin grid y con el visor visible")
+        BankWindowState(session: "grid-a", viewerCollapsed: true).save(first, defaults)
+        BankWindowState(session: "grid-b").save(second, defaults)
+        check(BankWindowState.load(first, defaults) == BankWindowState(session: "grid-a", viewerCollapsed: true) &&
+              BankWindowState.load(second, defaults) == BankWindowState(session: "grid-b"),
+              "cada banco recuerda su grid y su visor de archivos")
+
         // Cada sesión es del banco donde se creó; las de antes (o de un banco borrado) son del primero.
         let banks = [Bank(name: "A"), Bank(name: "B")]
         var old = Session.new(name: "vieja")

@@ -21,7 +21,7 @@ final class WorkspaceModel: ObservableObject {
     @Published var gitRoot: String?
     @Published var sessions: [String] = []
     @Published var sessionInfos: [TmuxSessionInfo] = []
-    @Published var selectedSession = ""
+    @Published var selectedSession = "" { didSet { if selectedSession != oldValue { saveBankState() } } }
     @Published var error: String?
     @Published var searchQuery = ""
     @Published var searchResults: [URL] = []
@@ -32,7 +32,7 @@ final class WorkspaceModel: ObservableObject {
     @Published var removalNotice: String?
     @Published var agentSelection = LiveSelectionState()
     @Published var browseChanges = false
-    @Published var viewerCollapsed = false
+    @Published var viewerCollapsed = false { didSet { if viewerCollapsed != oldValue { saveBankState() } } }
     @Published var builderID: UUID?
     // Worktrees por proyecto (lista desplegable)
     @Published var expandedProjects: Set<String> = Set(UserDefaults.standard.stringArray(forKey: "expandedProjects") ?? [])
@@ -61,16 +61,28 @@ final class WorkspaceModel: ObservableObject {
     }
 
     /// Cambia el banco de la ventana y selecciona su primer proyecto.
+    /// Cambia el banco de la ventana y vuelve a dejarlo como estaba la última vez:
+    /// su grid abierto (si sigue corriendo) y el visor de archivos oculto o visible.
     func switchBank(_ id: UUID, tmux: String?) {
         guard id != bank.id || bankID == nil else { return }
-        let switching = bankID != nil
+        restoringBank = true
+        defer { restoringBank = false }
         bankID = id
-        if switching {
-            selectedSession = ""
-            builderID = nil
-        }
+        builderID = nil
+        let state = BankWindowState.load(id)
+        viewerCollapsed = state.viewerCollapsed
+        selectedSession = state.session
+        refreshSessions(tmux: tmux)
         if let folder = folders.first { selectFolder(folder) } else { clearFolder() }
         refreshTrees(tmux: tmux, force: true)
+    }
+
+    /// Mientras se restaura un banco (o tmux deja de listar un grid) no se sobrescribe lo guardado.
+    private var restoringBank = false
+
+    private func saveBankState() {
+        guard !restoringBank, let bankID else { return }
+        BankWindowState(session: selectedSession, viewerCollapsed: viewerCollapsed).save(bankID)
     }
 
     func addFolder(_ path: String) {
@@ -197,7 +209,13 @@ final class WorkspaceModel: ObservableObject {
         if sessionInfos != infos { sessionInfos = infos }
         let names = infos.map(\.name)
         if sessions != names { sessions = names }
-        if !sessions.contains(selectedSession) { selectedSession = "" }
+        if !sessions.contains(selectedSession) {
+            // El grid ya no corre: se suelta en pantalla, pero el banco lo sigue recordando.
+            let restoring = restoringBank
+            restoringBank = true
+            selectedSession = ""
+            restoringBank = restoring
+        }
     }
 }
 

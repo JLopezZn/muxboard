@@ -45,6 +45,26 @@ enum Banks {
     }
 }
 
+/// Cómo quedó un banco la última vez que se usó: el grid abierto y si el visor de archivos estaba oculto.
+struct BankWindowState: Equatable {
+    static let key = "bankState"
+    var session = ""
+    var viewerCollapsed = false
+
+    static func load(_ bank: UUID, _ defaults: UserDefaults = .standard) -> BankWindowState {
+        let all = defaults.dictionary(forKey: key) as? [String: [String: Any]] ?? [:]
+        let values = all[bank.uuidString] ?? [:]
+        return BankWindowState(session: values["session"] as? String ?? "",
+                               viewerCollapsed: values["viewerCollapsed"] as? Bool ?? false)
+    }
+
+    func save(_ bank: UUID, _ defaults: UserDefaults = .standard) {
+        var all = defaults.dictionary(forKey: Self.key) ?? [:]
+        all[bank.uuidString] = ["session": session, "viewerCollapsed": viewerCollapsed]
+        defaults.set(all, forKey: Self.key)
+    }
+}
+
 /// Bancos compartidos por todas las ventanas; se guardan en las preferencias.
 final class BankStore: ObservableObject {
     static let shared = BankStore()
