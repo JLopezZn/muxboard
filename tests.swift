@@ -1031,6 +1031,42 @@ struct Tests {
         try live.move(pane: cells[0].id, by: -1)
         check(geometry().map(\.pid) == cells.map(\.pid), "mover antes lo regresa a su lugar")
 
+        // Mensaje a varios: llega solo a los paneles elegidos, entero aunque tenga varias líneas.
+        let inbox = (1...3).map { root.appendingPathComponent("mensaje-\($0)").path }
+        var lastPane = shell(tmux + ["new-session", "-d", "-s", "mensajes", "-x", "120", "-y", "30", "-P", "-F", "#{pane_id}",
+                                     "cat > \(TmuxScript.quote(inbox[0]))"]).1.trimmingCharacters(in: .newlines)
+        for path in inbox.dropFirst() {
+            lastPane = shell(tmux + ["split-window", "-d", "-t", lastPane, "-P", "-F", "#{pane_id}",
+                                     "cat > \(TmuxScript.quote(path))"]).1.trimmingCharacters(in: .newlines)
+        }
+        let messagePanes = shell(tmux + ["list-panes", "-t", "=mensajes:", "-F", "#{pane_id}"]).1.split(separator: "\n").map(String.init)
+        _ = shell(tmux + ["set-option", "-p", "-t", messagePanes[0], "@agent", "Claude"])
+        _ = shell(tmux + ["set-option", "-p", "-t", messagePanes[1], "@agent", "Copilot"])
+        let agents = try live.agents(sessionName: "mensajes")
+        check(agents.map(\.id) == messagePanes && agents.map(\.name) == ["Claude", "Copilot", "Panel 3"] &&
+              agents.allSatisfy { $0.command == "cat" },
+              "lista los agentes del grid con su nombre: \(agents)")
+        let message = "corre los tests;\ny dime qué falló ñ"
+        check(try live.send(message, to: [messagePanes[0], messagePanes[1]], sessionName: "mensajes", enter: true) == [messagePanes[0], messagePanes[1]],
+              "manda el mensaje a los agentes elegidos")
+        func received(_ path: String) -> String {
+            let deadline = Date().addingTimeInterval(5)
+            var text = ""
+            while Date() < deadline {
+                text = (try? String(contentsOfFile: path, encoding: .utf8)) ?? ""
+                if text.hasSuffix("\n"), text.contains("ñ") { break }
+                Thread.sleep(forTimeInterval: 0.1)
+            }
+            return text
+        }
+        check(received(inbox[0]) == message + "\n" && received(inbox[1]) == message + "\n",
+              "llega entero, con varias líneas, acentos y punto y coma: \(received(inbox[0]).debugDescription) \(received(inbox[1]).debugDescription)")
+        check(((try? String(contentsOfFile: inbox[2], encoding: .utf8)) ?? "").isEmpty, "no llega al agente que no se eligió")
+        check((try? live.send("x", to: ["%9999"], sessionName: "mensajes", enter: false)) == nil,
+              "no manda nada a un panel que ya no es del grid")
+        check(!shell(tmux + ["list-buffers", "-F", "#{buffer_name}"]).1.contains("muxboard-mensaje"), "no deja buffers de tmux")
+        _ = shell(tmux + ["kill-session", "-t", "=mensajes"])
+
         let currentPID = Int32(shell(tmux + ["list-clients", "-F", "#{client_pid}"]).1.trimmingCharacters(in: .whitespacesAndNewlines))!
         let router = TmuxDropRouter(tmux: tmux)
         func select(_ id: String) throws -> LivePaneSelection {

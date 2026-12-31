@@ -225,6 +225,7 @@ struct WorkspaceView: View {
     @State private var starting = false
     @State private var reconnect = 0
     @State private var liveAgentTarget: LiveAgentTarget?
+    @State private var broadcastTarget: BroadcastTarget?
     @State private var queuedLiveAgent: QueuedLiveAgent?
     @State private var removalCandidate: LivePaneSelection?
     @Environment(\.controlActiveState) private var controlActiveState
@@ -315,6 +316,14 @@ struct WorkspaceView: View {
             Button("Hacer pull") { model.pull(path, tmux: store.tmuxPath, confirmed: true) }
         } message: { path in
             Text("El pull cambiará archivos en \(path) mientras el agente trabaja. ¿Hacer pull de todos modos?")
+        }
+        .sheet(item: $broadcastTarget) { target in
+            BroadcastSheet(sessionName: target.sessionName, tmux: store.tmuxPath ?? "tmux",
+                           close: { broadcastTarget = nil },
+                           sent: { count in
+                               broadcastTarget = nil
+                               model.removalNotice = "Mensaje enviado a \(count) agente\(count == 1 ? "" : "s")."
+                           })
         }
         .sheet(item: $liveAgentTarget, onDismiss: {
             if let queued = queuedLiveAgent {
@@ -599,6 +608,7 @@ struct WorkspaceView: View {
             HStack(spacing: 12) {
                 newSessionButton
                 addAgentButton
+                broadcastButton
                 arrangeMenu
                 savedSessionsMenu
                 shellButton
@@ -608,6 +618,7 @@ struct WorkspaceView: View {
                 HStack(spacing: 12) {
                     newSessionButton
                     addAgentButton
+                    broadcastButton
                 }
                 HStack(spacing: 12) {
                     arrangeMenu
@@ -630,6 +641,15 @@ struct WorkspaceView: View {
         } label: { Label("Nueva sesión", systemImage: "plus") }
         .buttonStyle(.borderedProminent)
         .disabled(starting)
+    }
+
+    @ViewBuilder private var broadcastButton: some View {
+        if !model.selectedSession.isEmpty && model.builderID == nil && store.tmuxPath != nil {
+            Button {
+                broadcastTarget = BroadcastTarget(sessionName: model.selectedSession)
+            } label: { Label("Mensaje", systemImage: "paperplane") }
+            .help("Escribir un mensaje una vez y mandarlo a varios agentes")
+        }
     }
 
     @ViewBuilder private var addAgentButton: some View {

@@ -16,7 +16,7 @@ struct LiveSession {
     let tmux: [String]
 
     @discardableResult
-    private func run(_ args: [String]) throws -> String {
+    private func run(_ args: [String], input: String? = nil) throws -> String {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
         process.arguments = tmux + args
@@ -26,7 +26,13 @@ struct LiveSession {
         let err = Pipe()
         process.standardOutput = out
         process.standardError = err
+        let stdin = input.map { _ in Pipe() }
+        if let stdin { process.standardInput = stdin }
         try process.run()
+        if let stdin, let input {
+            stdin.fileHandleForWriting.write(Data(input.utf8))
+            try? stdin.fileHandleForWriting.close()
+        }
         let data = out.fileHandleForReading.readDataToEndOfFile()
         let error = err.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
@@ -166,6 +172,47 @@ struct LiveSession {
     }
 
     /// Mueve un panel un lugar antes (-1) o después (+1) en el orden del grid; los tamaños se conservan.
+    /// Un panel del grid al que se le puede mandar un mensaje.
+    struct Agent: Equatable, Identifiable {
+        /// Id de tmux (`%3`).
+        let id: String
+        let name: String
+        /// Lo que corre en el panel (por ejemplo `claude` o `zsh`).
+        let command: String
+    }
+
+    /// Paneles de la ventana actual del grid, en orden. Sin nombre de agente se llaman «Panel N».
+    func agents(sessionName: String) throws -> [Agent] {
+        try run(["list-panes", "-t", "=\(sessionName):", "-F", "#{pane_id}\t#{@agent}\t#{pane_current_command}"])
+            .split(separator: "\n").enumerated().map { index, line in
+                let f = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
+                let name = f.count > 1 ? f[1].trimmingCharacters(in: .whitespaces) : ""
+                return Agent(id: f[0], name: name.isEmpty ? "Panel \(index + 1)" : name, command: f.count > 2 ? f[2] : "")
+            }
+    }
+
+    /// Manda el mismo texto a varios paneles del grid. Se pega como un solo bloque (si el programa
+    /// lo pide, con pegado entre corchetes), así un mensaje de varias líneas no se envía por partes.
+    /// Con `enter` pulsa Enter después. Devuelve los paneles a los que llegó; falla si alguno ya no es del grid.
+    @discardableResult
+    func send(_ text: String, to panes: [String], sessionName: String, enter: Bool) throws -> [String] {
+        let current = Set(try agents(sessionName: sessionName).map(\.id))
+        let gone = panes.filter { !current.contains($0) }
+        guard gone.isEmpty else {
+            throw Failure(errorDescription: "Algunos agentes ya no están en el grid. Vuelve a abrir el mensaje.")
+        }
+        let buffer = "muxboard-mensaje-\(UUID().uuidString)"
+        try run(["load-buffer", "-b", buffer, "-"], input: text)
+        defer { _ = try? run(["delete-buffer", "-b", buffer]) }
+        for pane in panes where !text.isEmpty { try run(["paste-buffer", "-p", "-b", buffer, "-t", pane]) }
+        if enter {
+            // Algunos agentes ignoran un Enter que llega pegado al final del pegado.
+            if !text.isEmpty { usleep(150_000) }
+            for pane in panes { try run(["send-keys", "-t", pane, "Enter"]) }
+        }
+        return panes
+    }
+
     /// Devuelve el `@pane_id` de ambos paneles, o nil si ya estaba en la orilla.
     @discardableResult
     func move(pane: String, by offset: Int) throws -> (moved: String, other: String)? {
