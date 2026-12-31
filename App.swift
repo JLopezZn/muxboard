@@ -70,6 +70,8 @@ final class Store: ObservableObject {
             remember(drafts.flatMap { folders(of: $0) })
         }
         refreshRunning()
+        // Los agentes que ya usan `mux` reciben la versión nueva del comando sin rehacer al director.
+        if let tmuxPath { DispatchQueue.global(qos: .utility).async { _ = try? Mux.install(tmux: tmuxPath) } }
     }
 
     /// Banco de la última ventana activa (para ⌘N y ⌘S, que no saben de qué ventana vienen).
@@ -80,6 +82,32 @@ final class Store: ObservableObject {
     func select(_ id: UUID) {
         if let session = drafts.first(where: { $0.id == id }) { selections[bank(of: session)] = id }
     }
+    /// Convierte una sesión que corre sin guardar en una sesión de la lista (todavía sin guardar),
+    /// con sus paneles tal como están, para poder guardarla y aplicarle cambios en vivo.
+    func adopt(_ name: String, bank: UUID) {
+        if let existing = drafts.first(where: { $0.tmuxName == name }) {
+            selections[self.bank(of: existing)] = existing.id
+            return
+        }
+        guard let tmuxPath else { return }
+        do {
+            var session = Session(name: name, layout: try LiveSession(tmux: [tmuxPath]).capture(sessionName: name))
+            guard session.tmuxName == name else {
+                message = "El nombre «\(name)» tiene caracteres que Muxboard no usa en sesiones; renómbrala en tmux para guardarla."
+                return
+            }
+            session.folder = session.layout.panes.first?.folder ?? "~"
+            session.bank = bank
+            drafts.append(session)
+            selections[bank] = session.id
+            unsavedRunning.removeAll { $0.name == name }
+            running.insert(name)
+            refreshRunning()
+        } catch {
+            message = "No pude leer la sesión «\(name)»: \(error.localizedDescription)"
+        }
+    }
+
     func index(in bank: UUID) -> Int? { drafts.firstIndex { $0.id == selections[bank] && self.bank(of: $0) == bank } }
     var hasUnsaved: Bool { drafts.contains { isDirty($0) } }
     func isDirty(_ s: Session) -> Bool { saved[s.id] != s }
@@ -668,8 +696,11 @@ struct ContentView: View {
                                          destructive: true) { toTerminate = info }
                                 .fixedSize()
                         }
-                        .help("Sigue corriendo en tmux pero no está guardada. Ábrela desde el Espacio de trabajo o termínala.")
+                        .contentShape(Rectangle())
+                        .onTapGesture { store.adopt(info.name, bank: bank) }
+                        .help("Sigue corriendo en tmux pero no está guardada. Haz clic para verla y guardarla.")
                         .contextMenu {
+                            Button("Abrir para guardar") { store.adopt(info.name, bank: bank) }
                             Button("Terminar sesión…", role: .destructive) { toTerminate = info }
                         }
                     }

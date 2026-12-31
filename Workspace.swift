@@ -226,6 +226,8 @@ struct WorkspaceView: View {
     @State private var reconnect = 0
     @State private var liveAgentTarget: LiveAgentTarget?
     @State private var broadcastTarget: BroadcastTarget?
+    /// Panel tmux del director, si el agente seleccionado lo es.
+    @State private var directorPane: String?
     @State private var queuedLiveAgent: QueuedLiveAgent?
     @State private var removalCandidate: LivePaneSelection?
     @Environment(\.controlActiveState) private var controlActiveState
@@ -505,7 +507,10 @@ struct WorkspaceView: View {
                     if let candidate = model.agentSelection.requestConfirmation() {
                         removalCandidate = candidate
                     }
-                }, remove: removeLiveAgent, move: moveLiveAgent)
+                }, remove: removeLiveAgent, move: moveLiveAgent,
+                                  isDirector: directorPane != nil && directorPane == model.agentSelection.selected?.paneID,
+                                  director: toggleDirector)
+                    .task(id: model.agentSelection.selected?.paneID) { readDirector() }
                 Divider()
             }
             if let id = model.builderID, let index = store.drafts.firstIndex(where: { $0.id == id }) {
@@ -803,6 +808,43 @@ struct WorkspaceView: View {
                     if store.recordLiveLayout(sessionName: sessionName, { arrangement.saved($0, liveOrder: order) }) == .failed {
                         model.removalNotice = "El grid se reorganizó, pero no coincide con la sesión guardada; el acomodo no se guardó."
                     }
+                case .failure(let error):
+                    model.error = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    /// Lee si el agente seleccionado es el director (el rol vive en tmux, en la opción `@role` del panel).
+    private func readDirector() {
+        guard let tmux = store.tmuxPath, let pane = model.agentSelection.selected?.paneID else {
+            directorPane = nil
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let role = try? LiveSession(tmux: [tmux]).role(pane: pane)
+            DispatchQueue.main.async {
+                if model.agentSelection.selected?.paneID == pane { directorPane = role == "director" ? pane : nil }
+            }
+        }
+    }
+
+    private func toggleDirector(_ selection: LivePaneSelection) {
+        guard let tmux = store.tmuxPath else { return }
+        model.removalNotice = nil
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = Result {
+                let mux = try Mux.install(tmux: tmux)
+                return try LiveSession(tmux: [tmux]).toggleDirector(pane: selection.paneID, sessionName: selection.sessionName,
+                                                                    mux: mux.path)
+            }
+            DispatchQueue.main.async {
+                switch result {
+                case .success(let isDirector):
+                    directorPane = isDirector ? selection.paneID : nil
+                    model.removalNotice = isDirector
+                        ? "«\(selection.displayName)» ahora es el director: ya sabe que vive en tmux y cómo hablar con los demás."
+                        : "«\(selection.displayName)» ya no es el director."
                 case .failure(let error):
                     model.error = error.localizedDescription
                 }

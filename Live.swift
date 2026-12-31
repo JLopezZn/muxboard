@@ -213,6 +213,140 @@ struct LiveSession {
         return panes
     }
 
+    /// Lee el diseño de una sesión que está corriendo (paneles, nombres, carpetas y tamaños) para poder
+    /// guardarla. Marca con `@pane_id` los paneles que no lo tenían, así los cambios en vivo los reconocen.
+    func capture(sessionName: String) throws -> Node {
+        let window = try run(["display-message", "-p", "-t", "=\(sessionName):", "#{window_id}"])
+        let format = ["#{pane_id}", "#{@pane_id}", "#{@agent}", "#{pane_current_path}", "#{pane_current_command}"]
+            .joined(separator: "\t")
+        var panes: [String: Pane] = [:]
+        for (index, line) in try run(["list-panes", "-t", window, "-F", format]).split(separator: "\n").enumerated() {
+            let f = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
+            guard f.count == 5 else { continue }
+            var pane = Pane()
+            if let id = UUID(uuidString: f[1]) {
+                pane.id = id
+            } else {
+                try run(["set-option", "-p", "-t", f[0], "@pane_id", pane.id.uuidString])
+            }
+            let name = f[2].trimmingCharacters(in: .whitespaces)
+            pane.name = name.isEmpty ? "Panel \(index + 1)" : name
+            if name.isEmpty { try run(["set-option", "-p", "-t", f[0], "@agent", pane.name]) }
+            pane.folder = f[3]
+            // Solo sirve para volver a abrirla; un shell es un panel libre.
+            pane.command = Self.shells.contains(f[4]) ? "" : f[4]
+            panes[String(f[0].dropFirst())] = pane
+        }
+        let layout = try run(["display-message", "-p", "-t", window, "#{window_layout}"])
+        guard let node = Self.parseLayout(layout, panes: panes) else {
+            throw Failure(errorDescription: "No pude leer el acomodo de «\(sessionName)».")
+        }
+        return node
+    }
+
+    // Copilot y otros agentes se ven como `node`: no se sabe con qué comando se abrieron.
+    private static let shells: Set<String> = ["zsh", "bash", "sh", "fish", "-zsh", "-bash", "login", "node"]
+
+    /// Convierte `#{window_layout}` en un diseño. tmux 3.8 lo da en JSON
+    /// (`{"V":2,"L":{"t":"h","w":160,...,"c":[...]}}`); antes, como `a1b2,160x50,0,0{80x50,0,0,1,79x50,81,0,2}`.
+    static func parseLayout(_ text: String, panes: [String: Pane]) -> Node? {
+        if text.hasPrefix("{") { return parseJSONLayout(text, panes: panes) }
+        var s = Substring(text)
+        // Quita el checksum.
+        guard let comma = s.firstIndex(of: ",") else { return nil }
+        s = s[s.index(after: comma)...]
+        func number() -> Int? {
+            let digits = s.prefix { $0.isNumber }
+            guard !digits.isEmpty else { return nil }
+            s = s.dropFirst(digits.count)
+            return Int(digits)
+        }
+        func skip(_ c: Character) -> Bool {
+            guard s.first == c else { return false }
+            s = s.dropFirst()
+            return true
+        }
+        // Devuelve el nodo y su tamaño (ancho, alto).
+        func cell() -> (Node, Int, Int)? {
+            guard let w = number(), skip("x"), let h = number(), skip(","), number() != nil, skip(","), number() != nil
+            else { return nil }
+            if skip(",") {
+                guard let id = number(), let pane = panes[String(id)] else { return nil }
+                return (.pane(pane), w, h)
+            }
+            let close: Character
+            let sideBySide: Bool
+            if skip("{") { close = "}"; sideBySide = true } else if skip("[") { close = "]"; sideBySide = false } else { return nil }
+            var children: [(Node, Int)] = []
+            repeat {
+                guard let child = cell() else { return nil }
+                children.append((child.0, sideBySide ? child.1 : child.2))
+            } while skip(",")
+            guard skip(close), !children.isEmpty else { return nil }
+            return (fold(children[...], sideBySide: sideBySide).0, w, h)
+        }
+        guard let root = cell(), s.isEmpty else { return nil }
+        return root.0
+    }
+
+    private static func parseJSONLayout(_ text: String, panes: [String: Pane]) -> Node? {
+        guard let object = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
+              let root = object["L"] as? [String: Any] else { return nil }
+        func node(_ cell: [String: Any]) -> (Node, Int, Int)? {
+            guard let type = cell["t"] as? String, let w = cell["w"] as? Int, let h = cell["h"] as? Int else { return nil }
+            if type == "p" {
+                guard let id = cell["I"] as? String, let pane = panes[String(id.dropFirst())] else { return nil }
+                return (.pane(pane), w, h)
+            }
+            guard type == "h" || type == "v", let list = cell["c"] as? [[String: Any]], !list.isEmpty else { return nil }
+            let sideBySide = type == "h"
+            var children: [(Node, Int)] = []
+            for item in list {
+                guard let child = node(item) else { return nil }
+                children.append((child.0, sideBySide ? child.1 : child.2))
+            }
+            return (fold(children[...], sideBySide: sideBySide).0, w, h)
+        }
+        return node(root)?.0
+    }
+
+    /// tmux reparte entre varios hijos; el diseño de Muxboard es binario.
+    private static func fold(_ list: ArraySlice<(Node, Int)>, sideBySide: Bool) -> (Node, Int) {
+        guard list.count > 1, let head = list.first else { return list.first! }
+        let rest = fold(list.dropFirst(), sideBySide: sideBySide)
+        let total = head.1 + 1 + rest.1
+        return (.split(Split(sideBySide: sideBySide, ratio: Double(head.1) / Double(total), first: head.0, second: rest.0)), total)
+    }
+
+    /// El rol que Muxboard le dio al panel (por ahora solo «director»), o "" si no tiene.
+    func role(pane: String) throws -> String {
+        try run(["display-message", "-p", "-t", pane, "#{@role}"])
+    }
+
+    /// Hace director a un agente del grid, o se lo quita si ya lo era, y se lo explica con un mensaje.
+    /// Solo hay un director por grid: el anterior deja de serlo. Devuelve si el panel quedó como director.
+    @discardableResult
+    func toggleDirector(pane: String, sessionName: String, mux: String) throws -> Bool {
+        let all = try agents(sessionName: sessionName)
+        guard let me = all.first(where: { $0.id == pane }) else {
+            throw Failure(errorDescription: "Ese agente ya no está en el grid.")
+        }
+        if try role(pane: pane) == "director" {
+            try run(["set-option", "-p", "-u", "-t", pane, "@role"])
+            try send(Mux.farewell, to: [pane], sessionName: sessionName, enter: true)
+            return false
+        }
+        for other in all where other.id != pane && (try? role(pane: other.id)) == "director" {
+            try run(["set-option", "-p", "-u", "-t", other.id, "@role"])
+            try send(Mux.farewell, to: [other.id], sessionName: sessionName, enter: true)
+        }
+        try run(["set-option", "-p", "-t", pane, "@role", "director"])
+        let text = Mux.briefing(name: me.name, session: sessionName,
+                                peers: all.filter { $0.id != pane }.map(\.name), mux: mux)
+        try send(text, to: [pane], sessionName: sessionName, enter: true)
+        return true
+    }
+
     /// Devuelve el `@pane_id` de ambos paneles, o nil si ya estaba en la orilla.
     @discardableResult
     func move(pane: String, by offset: Int) throws -> (moved: String, other: String)? {

@@ -10,6 +10,10 @@ struct LiveAgentControls: View {
     let requestRemoval: () -> Void
     let remove: (LivePaneSelection) -> Void
     var move: ((LivePaneSelection, Int) -> Void)? = nil
+    /// El agente seleccionado es el director del grid.
+    var isDirector = false
+    /// Lo hace director o se lo quita.
+    var director: ((LivePaneSelection) -> Void)? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -32,7 +36,7 @@ struct LiveAgentControls: View {
             } else {
                 HStack(spacing: 8) {
                     if let selected {
-                        Label(selected.displayName, systemImage: "rectangle.inset.filled")
+                        Label(selected.displayName, systemImage: isDirector ? "crown.fill" : "rectangle.inset.filled")
                             .lineLimit(1)
                             .truncationMode(.middle)
                         Text(selected.paneID).font(.caption.monospaced()).foregroundStyle(.secondary)
@@ -46,6 +50,13 @@ struct LiveAgentControls: View {
                                      enabled: !disabled) { move(selected, -1) }
                         NativeButton(title: "Mover después", symbols: ["arrow.right"], help: "Mover después en el grid",
                                      enabled: !disabled) { move(selected, 1) }
+                    }
+                    if let selected, let director {
+                        NativeButton(title: isDirector ? "Quitar director" : "Hacer director",
+                                     symbol: isDirector ? "crown.fill" : "crown",
+                                     help: isDirector ? "Deja de coordinar a los demás agentes"
+                                                      : "Le explica que vive en tmux y cómo hablar con los demás agentes para coordinarlos",
+                                     enabled: !disabled) { director(selected) }
                     }
                     if selected != nil {
                         NativeButton(title: "Borrar agente", symbol: "trash", destructive: true,

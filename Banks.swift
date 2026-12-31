@@ -19,7 +19,10 @@ enum Banks {
            let banks = try? JSONDecoder().decode([Bank].self, from: data), !banks.isEmpty {
             return banks
         }
-        return [Bank(name: "Principal", folders: defaults.stringArray(forKey: legacyKey) ?? [])]
+        // Con el id del último banco usado, el estado que ya se guardó para él (grid y visor) sigue valiendo.
+        var bank = Bank(name: "Principal", folders: defaults.stringArray(forKey: legacyKey) ?? [])
+        if let last = defaults.string(forKey: "lastBank").flatMap(UUID.init(uuidString:)) { bank.id = last }
+        return [bank]
     }
 
     static func save(_ banks: [Bank], _ defaults: UserDefaults) {
@@ -74,6 +77,9 @@ final class BankStore: ObservableObject {
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         banks = Banks.load(defaults)
+        // El banco «Principal» de la primera vez se guarda ya: si no, cada arranque inventaría otro
+        // id y el banco perdería su grid y su visor de archivos.
+        if defaults.data(forKey: Banks.key) == nil { Banks.save(banks, defaults) }
     }
 
     var allFolders: [String] { Banks.allFolders(banks) }

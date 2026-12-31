@@ -1208,6 +1208,7 @@ struct Tests {
         try testWorktrees()
         testTmuxSessions()
         testBanks()
+        try testMux()
         testTerminalReplies()
         testArrangements()
         try testUpdater()
@@ -1381,6 +1382,204 @@ struct Tests {
     }
 
     /// Bancos de proyectos: migración de la lista anterior, cambios y a qué proyecto pertenece cada sesión.
+    /// El comando mux en un servidor tmux aislado: listar, leer, mensajes, preguntas y el director.
+    static func testMux() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("muxboard-mux-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let socket = "muxboard-test-mux-\(ProcessInfo.processInfo.processIdentifier)"
+        let tmux = ["tmux", "-L", socket, "-f", "/dev/null"]
+        defer {
+            _ = shell(tmux + ["kill-server"])
+            try? FileManager.default.removeItem(at: root)
+        }
+        let tmuxPath = shell(["which", "tmux"]).1.trimmingCharacters(in: .whitespacesAndNewlines)
+        let mux = try Mux.install(tmux: tmuxPath, root: root)
+        check(FileManager.default.isExecutableFile(atPath: mux.path) && mux.path.hasSuffix("bin/mux"), "instala el comando mux")
+        check(shell(["bash", "-n", mux.path]).0 == 0, "el comando mux es un script válido")
+
+        func inbox(_ name: String) -> String { root.appendingPathComponent(name).path }
+        let director = shell(tmux + ["new-session", "-d", "-s", "equipo", "-x", "160", "-y", "50", "-c", root.path, "-P", "-F", "#{pane_id}",
+                                     "cat > \(TmuxScript.quote(inbox("director")))"]).1.trimmingCharacters(in: .newlines)
+        func split(_ command: String) -> String {
+            let id = shell(tmux + ["split-window", "-d", "-t", director, "-c", root.path, "-P", "-F", "#{pane_id}", command]).1
+                .trimmingCharacters(in: .newlines)
+            _ = shell(tmux + ["select-layout", "-t", director, "tiled"])
+            return id
+        }
+        let first = split("cat > \(TmuxScript.quote(inbox("uno")))")
+        let second = split("cat > \(TmuxScript.quote(inbox("dos")))")
+        let busy = split("while [ ! -e \(TmuxScript.quote(inbox("listo"))) ]; do echo trabajando; sleep 0.2; done; cat > \(TmuxScript.quote(inbox("ocupado")))")
+        for (pane, name) in [(director, "director"), (first, "Agente 1"), (second, "Agente 2"), (busy, "Ocupado")] {
+            _ = shell(tmux + ["set-option", "-p", "-t", pane, "@agent", name])
+        }
+        let socketPath = shell(tmux + ["display-message", "-p", "#{socket_path}"]).1.trimmingCharacters(in: .newlines)
+
+        func run(_ pane: String?, _ args: [String], env extra: [String: String] = [:]) -> (status: Int32, output: String) {
+            let process = Process()
+            process.executableURL = mux
+            process.arguments = args
+            var env = ProcessInfo.processInfo.environment
+            env["TMUX"] = nil
+            env["TMUX_PANE"] = nil
+            if let pane {
+                env["TMUX"] = "\(socketPath),0,0"
+                env["TMUX_PANE"] = pane
+            } else {
+                // Nunca el servidor tmux real del usuario.
+                env["MUX_SOCK"] = root.appendingPathComponent("sin-servidor").path
+            }
+            env["MUX_QUIET"] = "1"
+            env.merge(extra) { _, new in new }
+            process.environment = env
+            let pipe = Pipe()
+            process.standardOutput = pipe
+            process.standardError = pipe
+            try! process.run()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            return (process.terminationStatus, String(decoding: data, as: UTF8.self))
+        }
+        func contents(_ name: String, containing text: String, seconds: Double = 8) -> String {
+            let deadline = Date().addingTimeInterval(seconds)
+            var value = ""
+            while Date() < deadline {
+                value = (try? String(contentsOfFile: inbox(name), encoding: .utf8)) ?? ""
+                if value.contains(text) { break }
+                Thread.sleep(forTimeInterval: 0.1)
+            }
+            return value
+        }
+
+        let noServer = run(nil, ["list"])
+        check(noServer.status != 0 && noServer.output.contains("no puedo conectarme a tmux"), "avisa si no alcanza a tmux: \(noServer.output)")
+        let outside = run(nil, ["list"], env: ["MUX_SOCK": socketPath])
+        check(outside.status != 0 && outside.output.contains("solo funciona dentro"), "fuera de un panel explica que solo funciona en uno: \(outside.output)")
+        let who = run(director, ["whoami"]).output
+        check(who.contains("«director» (\(director))") && who.contains("«equipo»"), "sabe quién es y en qué grid vive: \(who)")
+        let listed = run(director, ["list"]).output
+        check(listed.contains("- director (tú) [\(director)]") && listed.contains("- Agente 1 [\(first)]") &&
+              listed.contains("- Agente 2 [\(second)]") && listed.contains(root.path),
+              "lista a los agentes con su panel y su carpeta: \(listed)")
+        let unknown = run(director, ["send", "Nadie", "hola"])
+        check(unknown.status != 0 && unknown.output.contains("no hay ningún agente llamado «Nadie»"), "avisa si el agente no existe")
+        check(run(director, ["send", "director", "hola"]).output.contains("ese eres tú"), "no se manda mensajes a sí mismo")
+
+        // Director: se le explica que vive en tmux y cómo hablar con los demás.
+        let live = LiveSession(tmux: tmux)
+        check(try live.toggleDirector(pane: director, sessionName: "equipo", mux: mux.path), "marca al agente como director")
+        let briefing = contents("director", containing: "sigue con lo que estabas haciendo")
+        check(briefing.contains("Ahora eres el DIRECTOR") && briefing.contains("tu nombre es «director»") &&
+              ["«Agente 1»", "«Agente 2»", "«Ocupado»"].allSatisfy(briefing.contains) && briefing.contains(TmuxScript.quote(mux.path) + " ask"),
+              "el director recibe sus instrucciones: \(briefing.debugDescription)")
+        check(try live.role(pane: director) == "director" && run(director, ["whoami"]).output.contains("Rol: director"),
+              "el panel queda marcado como director")
+        check(try live.toggleDirector(pane: first, sessionName: "equipo", mux: mux.path) &&
+              (try live.role(pane: director)).isEmpty &&
+              contents("director", containing: "Ya no eres el director").contains("Ya no eres el director"),
+              "solo hay un director por grid")
+        check(try !live.toggleDirector(pane: first, sessionName: "equipo", mux: mux.path) && live.role(pane: first).isEmpty,
+              "se le puede quitar el rol")
+        check(try live.toggleDirector(pane: director, sessionName: "equipo", mux: mux.path), "vuelve a ser director")
+        _ = contents("uno", containing: "Ya no eres el director")
+
+        // Mensaje: llega entero, con quién lo manda y cómo contestarle.
+        let sent = run(director, ["send", "agente 1", "revisa los tests;\ny dime ñ"])
+        check(sent.status == 0 && sent.output.contains("«Agente 1»"), "deja el mensaje en el buzón: \(sent.output)")
+        let got = contents("uno", containing: "send \"director\"")
+        check(got.contains("[mensaje de director] revisa los tests;\ny dime ñ\n(Para contestarle: \"\(mux.path)\" send \"director\""),
+              "el mensaje llega entero y con remitente: \(got.debugDescription)")
+        let read = run(director, ["read", "Agente 1", "--lineas", "200"]).output
+        check(read.contains("revisa los tests;"), "lee la pantalla de otro agente: \(read.debugDescription)")
+
+        // El buzón espera a que el agente esté libre.
+        check(run(director, ["send", "Ocupado", "cuando puedas"], env: ["MUX_QUIET": "2"]).status == 0, "deja un mensaje a un agente ocupado")
+        Thread.sleep(forTimeInterval: 1.5)
+        check(!shell(tmux + ["capture-pane", "-p", "-t", busy]).1.contains("[mensaje de director]"),
+              "no interrumpe a un agente que está trabajando")
+        FileManager.default.createFile(atPath: inbox("listo"), contents: nil)
+        check(contents("ocupado", containing: "cuando puedas", seconds: 15).contains("[mensaje de director] cuando puedas"),
+              "lo entrega cuando el agente queda libre")
+
+        // Pregunta con respuesta a tiempo.
+        let asking = Process()
+        asking.executableURL = mux
+        asking.arguments = ["ask", "--espera", "15", "Agente 2", "¿qué cambiaste?"]
+        var env = ProcessInfo.processInfo.environment
+        env["TMUX"] = "\(socketPath),0,0"
+        env["TMUX_PANE"] = director
+        env["MUX_QUIET"] = "1"
+        asking.environment = env
+        let answer = Pipe()
+        asking.standardOutput = answer
+        try asking.run()
+        let question = contents("dos", containing: "tu respuesta")
+        let id = question.components(separatedBy: "[pregunta #").dropFirst().first?.prefix(4) ?? ""
+        check(question.contains("de director] ¿qué cambiaste?") && Int(id) != nil, "la pregunta llega con su número: \(question.debugDescription)")
+        let replied = run(second, ["reply", String(id), "el login, y pasan los tests"])
+        check(replied.status == 0 && replied.output.contains("«director»"), "contesta la pregunta: \(replied.output)")
+        let output = String(decoding: answer.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        asking.waitUntilExit()
+        check(output.contains("Respuesta de «Agente 2»:\nel login, y pasan los tests"), "el director recibe la respuesta: \(output)")
+        check(run(second, ["reply", String(id), "otra vez"]).output.contains("no hay ninguna pregunta"), "una pregunta se contesta una vez")
+
+        // Sin las variables de tmux (agentes que limpian el entorno): encuentra su panel por sus procesos padre.
+        let bare = split("env -u TMUX -u TMUX_PANE MUX_SOCK=\(TmuxScript.quote(socketPath)) \(TmuxScript.quote(mux.path)) whoami > \(TmuxScript.quote(inbox("sin-variables"))); cat")
+        let bareWho = contents("sin-variables", containing: "grid")
+        check(bareWho.contains("(\(bare)) en el grid «equipo»"), "sin TMUX encuentra su panel: \(bareWho)")
+        _ = shell(tmux + ["kill-pane", "-t", bare])
+
+        // Pregunta que se responde tarde: la respuesta llega como mensaje al panel del director.
+        let late = run(director, ["ask", "--espera", "1", "Agente 2", "¿y la rama?"])
+        check(late.output.contains("aún no responde"), "avisa cuando la respuesta tarda: \(late.output)")
+        let lateQuestion = contents("dos", containing: "¿y la rama?")
+        let lateID = lateQuestion.components(separatedBy: "[pregunta #").last?.prefix(4) ?? ""
+        let noEnv = run(nil, ["reply", String(lateID), "feat/login"], env: ["MUX_SOCK": socketPath])
+        check(noEnv.status == 0 && noEnv.output.contains("«director»"), "contesta con solo el número, aunque no sepa su panel: \(noEnv.output)")
+        check(contents("director", containing: "feat/login").contains("[respuesta de Agente 2 a tu pregunta #\(lateID)] feat/login"),
+              "la respuesta tardía llega al panel del director")
+
+        // Límite de mensajes para que dos agentes no se queden contestándose sin fin.
+        let flood = run(director, ["send", "--todos", "uno más"], env: ["MUX_LIMIT": "3"])
+        check(flood.status != 0 && flood.output.contains("demasiados mensajes"), "limita los mensajes por minuto: \(flood.output)")
+        let everyone = run(director, ["send", "--todos", "junta"])
+        check(everyone.status == 0 && everyone.output.components(separatedBy: "Mensaje para").count == 4,
+              "--todos les escribe a todos menos a él: \(everyone.output)")
+        check(contents("dos", containing: "junta").contains("[mensaje de director] junta"), "llega a todos")
+        check(!shell(tmux + ["list-buffers", "-F", "#{buffer_name}"]).1.contains("mux-"), "no deja buffers de tmux")
+
+        // Guardar una sesión que corre sin guardar: se leen sus paneles y su acomodo.
+        let a = Pane(name: "A"), b = Pane(name: "B"), c = Pane(name: "C")
+        let parsed = LiveSession.parseLayout("b25d,160x50,0,0{80x50,0,0,1,79x50,81,0[79x25,81,0,2,79x24,81,26,3]}",
+                                             panes: ["1": a, "2": b, "3": c])
+        var shape = ""
+        if case .split(let outer)? = parsed, case .split(let inner) = outer.second {
+            shape = "\(outer.sideBySide) \(outer.ratio) \(inner.sideBySide) \(inner.ratio)"
+        }
+        check(shape == "true 0.5 false 0.5" && parsed?.panes == [a, b, c],
+              "lee el acomodo de tmux: \(String(describing: parsed))")
+        let json = LiveSession.parseLayout(#"{"V":2,"L":{"t":"h","w":160,"h":50,"x":0,"y":0,"c":[{"t":"p","w":80,"h":50,"x":0,"y":0,"i":0,"I":"%1"},{"t":"v","w":79,"h":50,"x":81,"y":0,"c":[{"t":"p","w":79,"h":25,"x":81,"y":0,"i":1,"I":"%2"},{"t":"p","w":79,"h":24,"x":81,"y":26,"i":2,"I":"%3"}]}]}}"#,
+                                           panes: ["1": a, "2": b, "3": c])
+        var jsonShape = ""
+        if case .split(let outer)? = json, case .split(let inner) = outer.second {
+            jsonShape = "\(outer.sideBySide) \(outer.ratio) \(inner.sideBySide) \(inner.ratio)"
+        }
+        check(jsonShape == "true 0.5 false 0.5" && json?.panes == [a, b, c], "lee el acomodo en JSON de tmux 3.8: \(String(describing: json))")
+        let listedAgain = run(director, ["list"]).output
+        check(listedAgain.contains("- director (tú) (director) [\(director)] · ") && listedAgain.contains("· cat · ") && listedAgain.contains(root.path),
+              "list muestra el rol, el programa y la carpeta: \(listedAgain)")
+        check(LiveSession.parseLayout("b25d,10x10,0,0,9", panes: [:]) == nil && LiveSession.parseLayout("basura", panes: [:]) == nil,
+              "no inventa un diseño si no lo entiende")
+        let captured = try live.capture(sessionName: "equipo")
+        check(Set(captured.panes.map(\.name)) == ["director", "Agente 1", "Agente 2", "Ocupado"] &&
+              captured.panes.allSatisfy { $0.folder.hasSuffix(root.path) },
+              "captura los agentes de la sesión con su carpeta: \(captured.panes)")
+        let marks = shell(tmux + ["list-panes", "-t", "=equipo:", "-F", "#{@pane_id}"]).1.split(separator: "\n").map(String.init)
+        check(Set(marks) == Set(captured.panes.map(\.id.uuidString)), "marca los paneles para reconocerlos en vivo")
+        var adopted = Session(name: "equipo", layout: captured)
+        adopted.folder = root.path
+        check(try live.apply(adopted) == 0, "aplicar en vivo la sesión capturada no abre paneles de más")
+    }
+
     static func testBanks() {
         let suite = "muxboard-test-bancos-\(ProcessInfo.processInfo.processIdentifier)"
         let defaults = UserDefaults(suiteName: suite)!
@@ -1408,6 +1607,15 @@ struct Tests {
         store.remove(store.banks[1].id)
         store.remove(store.banks[0].id)
         check(store.banks.count == 1, "siempre queda al menos un banco")
+
+        let fresh = UserDefaults(suiteName: suite + "-nuevo")!
+        fresh.removePersistentDomain(forName: suite + "-nuevo")
+        defer { fresh.removePersistentDomain(forName: suite + "-nuevo") }
+        let lastUsed = UUID()
+        fresh.set(lastUsed.uuidString, forKey: "lastBank")
+        let firstLaunch = BankStore(defaults: fresh).banks
+        check(firstLaunch.count == 1 && firstLaunch[0].id == lastUsed && BankStore(defaults: fresh).banks == firstLaunch,
+              "el banco de la primera vez se guarda y conserva su id entre arranques")
 
         let first = UUID(), second = UUID()
         check(BankWindowState.load(first, defaults) == BankWindowState(), "un banco nuevo empieza sin grid y con el visor visible")
