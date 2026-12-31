@@ -286,6 +286,8 @@ struct Session: Codable, Equatable, Identifiable {
     var dark: Bool?
     /// Porcentaje de opacidad del fondo en modo oscuro.
     var opacity: Int?
+    /// Banco de proyectos al que pertenece; nil en las sesiones de antes de los bancos (son del primero).
+    var bank: UUID?
     var layout: Node
 
     var isDark: Bool { dark ?? true }

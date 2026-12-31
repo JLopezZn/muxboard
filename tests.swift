@@ -1171,6 +1171,7 @@ struct Tests {
         try testIdleIndicators(root: root, socket: socket)
         try testWorktrees()
         testTmuxSessions()
+        testBanks()
         testTerminalReplies()
         testArrangements()
         try testUpdater()
@@ -1341,5 +1342,52 @@ struct Tests {
         check(groups.saved.map(\.name) == ["guardada"] && groups.unsaved.map(\.name) == ["huerfana"] &&
               groups.others.map(\.name) == ["mia"],
               "separa guardadas, corriendo sin guardar y otras sesiones de tmux")
+    }
+
+    /// Bancos de proyectos: migración de la lista anterior, cambios y a qué proyecto pertenece cada sesión.
+    static func testBanks() {
+        let suite = "muxboard-test-bancos-\(ProcessInfo.processInfo.processIdentifier)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(["/p/uno", "/p/dos"], forKey: Banks.legacyKey)
+        let store = BankStore(defaults: defaults)
+        check(store.banks.count == 1 && store.banks[0].name == "Principal" && store.banks[0].folders == ["/p/uno", "/p/dos"],
+              "la lista de proyectos de antes se vuelve el banco Principal: \(store.banks)")
+        let work = store.add(name: "  Trabajo ")
+        store.addFolder("/p/tres", to: work)
+        store.addFolder("/p/tres", to: work)
+        store.addFolder("/p/uno", to: work)
+        check(store.bank(work).name == "Trabajo" && store.bank(work).folders == ["/p/tres", "/p/uno"],
+              "crea un banco y no repite proyectos: \(store.bank(work))")
+        check(store.add(name: "   ") != work && store.banks.last?.name == "Banco 3", "un nombre vacío usa uno por omisión")
+        store.rename(work, to: "Oficina")
+        store.removeFolder("/p/uno", from: work)
+        let reloaded = BankStore(defaults: defaults)
+        check(reloaded.banks == store.banks && reloaded.bank(work).name == "Oficina" && reloaded.bank(work).folders == ["/p/tres"],
+              "renombra, quita proyectos y lo guarda: \(reloaded.banks)")
+        check(defaults.stringArray(forKey: Banks.legacyKey) == ["/p/uno", "/p/dos", "/p/tres"],
+              "la lista anterior queda con todos los proyectos")
+        store.remove(work)
+        check(store.banks.count == 2 && store.bank(work).id == store.banks[0].id, "borra el banco y cae al primero")
+        store.remove(store.banks[1].id)
+        store.remove(store.banks[0].id)
+        check(store.banks.count == 1, "siempre queda al menos un banco")
+
+        // Cada sesión es del banco donde se creó; las de antes (o de un banco borrado) son del primero.
+        let banks = [Bank(name: "A"), Bank(name: "B")]
+        var old = Session.new(name: "vieja")
+        var mine = Session.new(name: "mia")
+        mine.bank = banks[1].id
+        check(Banks.owner(of: old, in: banks) == banks[0].id && Banks.owner(of: mine, in: banks) == banks[1].id,
+              "una sesión sin banco es del primero")
+        old.bank = UUID()
+        check(Banks.owner(of: old, in: banks) == banks[0].id, "la de un banco que ya no existe pasa al primero")
+        let shown = Banks.visible([TmuxSessionInfo(name: "mia", panes: 1, fromMuxboard: true),
+                                   TmuxSessionInfo(name: "vieja", panes: 1, fromMuxboard: true),
+                                   TmuxSessionInfo(name: "huerfana", panes: 1, fromMuxboard: true),
+                                   TmuxSessionInfo(name: "tmux", panes: 1, fromMuxboard: false)],
+                                  drafts: [old, mine], bank: banks[1].id, banks: banks)
+        check(shown.map(\.name) == ["mia", "huerfana", "tmux"],
+              "un banco ve sus grids y los que no son de ningún banco: \(shown.map(\.name))")
     }
 }

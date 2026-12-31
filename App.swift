@@ -24,7 +24,8 @@ final class Store: ObservableObject {
 
     @Published var drafts: [Session] = []
     @Published private(set) var saved: [UUID: Session] = [:]
-    @Published var selection: UUID?
+    /// Sesión elegida en la pestaña Sesiones, por banco (cada ventana ve la de su banco).
+    @Published var selections: [UUID: UUID] = [:]
     @Published var paneSelection: UUID?
     @Published var pendingProjectDrop: PendingProjectDrop?
     @Published var running: Set<String> = []
@@ -64,7 +65,6 @@ final class Store: ObservableObject {
             }
         }
         if drafts.isEmpty { drafts = [Session.new(name: "agentes")] }
-        selection = drafts.first?.id
         // La primera vez, parte de las carpetas de las sesiones ya guardadas.
         if UserDefaults.standard.object(forKey: "recentFolders") == nil {
             remember(drafts.flatMap { folders(of: $0) })
@@ -72,7 +72,15 @@ final class Store: ObservableObject {
         refreshRunning()
     }
 
-    var index: Int? { drafts.firstIndex { $0.id == selection } }
+    /// Banco de la última ventana activa (para ⌘N y ⌘S, que no saben de qué ventana vienen).
+    var currentBank: UUID {
+        BankStore.shared.bank(UUID(uuidString: UserDefaults.standard.string(forKey: "lastBank") ?? "")).id
+    }
+    func bank(of session: Session) -> UUID { Banks.owner(of: session, in: BankStore.shared.banks) ?? currentBank }
+    func select(_ id: UUID) {
+        if let session = drafts.first(where: { $0.id == id }) { selections[bank(of: session)] = id }
+    }
+    func index(in bank: UUID) -> Int? { drafts.firstIndex { $0.id == selections[bank] && self.bank(of: $0) == bank } }
     var hasUnsaved: Bool { drafts.contains { isDirty($0) } }
     func isDirty(_ s: Session) -> Bool { saved[s.id] != s }
 
@@ -142,7 +150,7 @@ final class Store: ObservableObject {
 
     @discardableResult
     func save(_ id: UUID? = nil) -> Bool {
-        guard let session = drafts.first(where: { $0.id == (id ?? selection) }) else { return false }
+        guard let session = drafts.first(where: { $0.id == (id ?? selections[currentBank]) }) else { return false }
         if session.name.trimmingCharacters(in: .whitespaces).isEmpty {
             message = "Ponle un nombre a la sesión."
             return false
@@ -175,11 +183,13 @@ final class Store: ObservableObject {
     }
 
     @discardableResult
-    func add(quick: Bool = false) -> UUID {
+    /// Sin banco usa el de la última ventana activa.
+    func add(quick: Bool = false, bank: UUID? = nil) -> UUID {
         let name = freeName("sesion")
-        let session = quick ? Session.quick(name: name) : Session.new(name: name)
+        var session = quick ? Session.quick(name: name) : Session.new(name: name)
+        session.bank = bank ?? BankStore.shared.bank(UUID(uuidString: UserDefaults.standard.string(forKey: "lastBank") ?? "")).id
         drafts.append(session)
-        selection = session.id
+        select(session.id)
         paneSelection = nil
         return session.id
     }
@@ -199,7 +209,7 @@ final class Store: ObservableObject {
               drafts[index].layout.panes.contains(where: { $0.id == drop.paneID }) else { return false }
         drafts[index].layout = drafts[index].layout.configuringAgent(drop.paneID, name: name,
                                                                       command: command, folder: drop.folder)
-        selection = drop.sessionID
+        select(drop.sessionID)
         paneSelection = drop.paneID
         return true
     }
@@ -209,19 +219,22 @@ final class Store: ObservableObject {
         copy.id = UUID()
         copy.name = freeName(copy.name + "-copia")
         drafts.append(copy)
-        selection = copy.id
+        select(copy.id)
     }
 
     func delete(_ id: UUID) {
+        let owner = drafts.first { $0.id == id }.map(bank(of:))
         drafts.removeAll { $0.id == id }
         saved[id] = nil
         do { try persist() } catch { message = "No se pudo guardar: \(error.localizedDescription)" }
-        if drafts.isEmpty { add() }
-        if selection == id { selection = drafts.first?.id }
+        if let owner, !drafts.contains(where: { bank(of: $0) == owner }) { _ = add(bank: owner) }
+        for (bank, selected) in selections where selected == id {
+            selections[bank] = drafts.first { self.bank(of: $0) == bank }?.id
+        }
     }
 
-    func revert() {
-        guard let i = index, let original = saved[drafts[i].id] else { return }
+    func revert(_ id: UUID) {
+        guard let i = drafts.firstIndex(where: { $0.id == id }), let original = saved[id] else { return }
         drafts[i] = original
     }
 
@@ -262,8 +275,8 @@ final class Store: ObservableObject {
 
     /// Guarda y suma los paneles nuevos a la sesión corriendo, sin cerrar los agentes.
     @discardableResult
-    func applyLive() -> Bool {
-        guard let i = index, let tmuxPath, save() else { return false }
+    func applyLive(_ id: UUID) -> Bool {
+        guard let i = drafts.firstIndex(where: { $0.id == id }), let tmuxPath, save(id) else { return false }
         do {
             let added = try LiveSession(tmux: [tmuxPath]).apply(drafts[i])
             notice = added == 0 ? "Grid actualizado." : "Paneles agregados: \(added)."
@@ -275,8 +288,8 @@ final class Store: ObservableObject {
     }
 
     /// Guarda, genera el script y lo ejecuta en Terminal. Si la sesión ya existe, se conecta a ella.
-    func launch(recreate: Bool) {
-        guard let i = index else { return }
+    func launch(_ id: UUID, recreate: Bool) {
+        guard let i = drafts.firstIndex(where: { $0.id == id }) else { return }
         let session = drafts[i]
         guard let tmuxPath else {
             message = "No encontré tmux. Instálalo con: brew install tmux"
@@ -287,7 +300,7 @@ final class Store: ObservableObject {
             message = "Estas carpetas no existen:\n" + session.missingFolders.joined(separator: "\n")
             return
         }
-        guard save() else { return }
+        guard save(session.id) else { return }
         if recreate { kill(session.tmuxName) }
         do {
             let run = directory.appendingPathComponent("run")
@@ -372,14 +385,16 @@ struct MuxboardApp: App {
     }
 
     var body: some Scene {
-        Window("Muxboard", id: "main") {
-            MainView(store: store)
+        // Cada ventana muestra un banco de proyectos (el valor de la ventana es el id del banco).
+        WindowGroup("Muxboard", id: "main", for: UUID.self) { $bankID in
+            MainView(store: store, bankID: $bankID)
                 .frame(minWidth: 1040, minHeight: 620)
         }
         .defaultSize(width: 1240, height: 760)
         .commands {
             CommandGroup(replacing: .newItem) {
-                Button("Nueva sesión") { store.add() }.keyboardShortcut("n")
+                Button("Nueva sesión") { _ = store.add() }.keyboardShortcut("n")
+                NewWindowButton()
             }
             CommandGroup(replacing: .saveItem) {
                 Button("Guardar sesión") { store.save() }.keyboardShortcut("s")
@@ -399,16 +414,35 @@ struct MuxboardApp: App {
 
 // MARK: - Vistas
 
+struct NewWindowButton: View {
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        Button("Nueva ventana") { openWindow(id: "main") }
+            .keyboardShortcut("n", modifiers: [.command, .shift])
+    }
+}
+
 struct MainView: View {
     @ObservedObject var store: Store
+    @Binding var bankID: UUID?
+    @ObservedObject private var banks = BankStore.shared
     @StateObject private var workspaceModel = WorkspaceModel()
     @State private var workspace = true
+    @State private var window: NSWindow?
+    @Environment(\.controlActiveState) private var controlActiveState
     @AppStorage("darkAppearance") private var darkAppearance = true
+    /// Último banco usado: una ventana nueva empieza con él.
+    @AppStorage("lastBank") private var lastBank = ""
+
+    private var title: String {
+        "Muxboard - \(workspaceModel.bank.name)"
+    }
 
     var body: some View {
         VStack(spacing: 0) {
             HStack {
-                Text("Muxboard").font(.headline)
+                Text(title).font(.headline)
                 Spacer()
                 Picker("Vista", selection: $workspace) {
                     Text("Espacio de trabajo").tag(true)
@@ -427,12 +461,31 @@ struct MainView: View {
             if workspace {
                 WorkspaceView(store: store, model: workspaceModel)
             } else {
-                ContentView(store: store)
+                ContentView(store: store, bank: workspaceModel.bank.id)
             }
         }
         .modifier(AppAppearance(dark: darkAppearance))
         .tint(.blue)
-        .sheet(item: $store.pendingProjectDrop) { drop in
+        .navigationTitle(title)
+        .background(WindowReader(window: $window))
+        .onAppear {
+            let id = BankStore.shared.bank(bankID ?? UUID(uuidString: lastBank)).id
+            workspaceModel.switchBank(id, tmux: store.tmuxPath)
+            if bankID != id { bankID = id }
+        }
+        .onChange(of: controlActiveState) {
+            if controlActiveState == .key { lastBank = workspaceModel.bank.id.uuidString }
+        }
+        .onChange(of: workspaceModel.bankID) {
+            guard let id = workspaceModel.bankID else { return }
+            if bankID != id { bankID = id }
+            lastBank = id.uuidString
+        }
+        .onChange(of: bankID) {
+            if let bankID, workspaceModel.bankID != bankID { workspaceModel.switchBank(bankID, tmux: store.tmuxPath) }
+        }
+        .sheet(item: Binding(get: { FrontWindow.contains(window) ? store.pendingProjectDrop : nil },
+                             set: { store.pendingProjectDrop = $0 })) { drop in
             ProjectAgentSheet(drop: drop, store: store)
         }
     }
@@ -506,10 +559,21 @@ struct RecentFolderList: View {
 
 struct ContentView: View {
     @ObservedObject var store: Store
+    /// Banco de la ventana: solo se listan sus sesiones.
+    let bank: UUID
     @State private var toDelete: Session?
     @State private var toTerminate: TmuxSessionInfo?
     @State private var askRunning = false
+    @State private var window: NSWindow?
     private let timer = Timer.publish(every: 3, on: .main, in: .common).autoconnect()
+
+    private func mine(_ session: Session) -> Bool { Banks.owner(of: session, in: BankStore.shared.banks) == bank }
+
+    /// Si la sesión elegida es de otro banco, elige la primera de este.
+    private func selectMine() {
+        if store.index(in: bank) != nil { return }
+        store.selections[bank] = store.drafts.first(where: mine)?.id
+    }
 
     var body: some View {
         // Sin NavigationSplitView: ese contenedor agrega su propia barra a la ventana
@@ -520,7 +584,7 @@ struct ContentView: View {
                 .frame(width: 210)
             Divider()
             Group {
-                if let i = store.index {
+                if let i = store.index(in: bank) {
                     detail($store.drafts[i])
                 } else {
                     Color.clear
@@ -529,7 +593,11 @@ struct ContentView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .onReceive(timer) { _ in store.refreshRunning() }
-        .alert("Muxboard", isPresented: Binding(get: { store.message != nil }, set: { if !$0 { store.message = nil } })) {
+        .onAppear(perform: selectMine)
+        .onChange(of: bank) { selectMine() }
+        .background(WindowReader(window: $window))
+        .alert("Muxboard", isPresented: Binding(get: { store.message != nil && FrontWindow.contains(window) },
+                                                set: { if !$0 { store.message = nil } })) {
             Button("OK") {}
         } message: {
             Text(store.message ?? "")
@@ -565,9 +633,9 @@ struct ContentView: View {
     }
 
     private var sidebar: some View {
-        List(selection: $store.selection) {
+        List(selection: Binding(get: { store.selections[bank] }, set: { store.selections[bank] = $0 })) {
             Section("Sesiones") {
-                ForEach(store.drafts) { s in
+                ForEach(store.drafts.filter(mine)) { s in
                     HStack {
                         Image(systemName: "circle.fill")
                             .font(.system(size: 8))
@@ -608,17 +676,17 @@ struct ContentView: View {
                 }
             }
         }
-        .onChange(of: store.selection) {
+        .onChange(of: store.selections[bank]) {
             store.paneSelection = nil
             store.notice = nil
         }
         .safeAreaInset(edge: .bottom) {
             HStack {
-                Button { store.add() } label: { Label("Nueva", systemImage: "plus") }
+                Button { _ = store.add(bank: bank) } label: { Label("Nueva", systemImage: "plus") }
                 Spacer()
-                Button { if let id = store.selection { store.duplicate(id) } } label: { Image(systemName: "plus.square.on.square") }
+                Button { if let id = store.selections[bank] { store.duplicate(id) } } label: { Image(systemName: "plus.square.on.square") }
                     .help("Duplicar sesión")
-                Button { toDelete = store.index.map { store.drafts[$0] } } label: { Image(systemName: "trash") }
+                Button { toDelete = store.index(in: bank).map { store.drafts[$0] } } label: { Image(systemName: "trash") }
                     .help("Eliminar sesión")
             }
             .padding(10)
@@ -675,18 +743,18 @@ struct ContentView: View {
                 if isRunning {
                     Label("Corriendo en tmux", systemImage: "circle.fill").foregroundStyle(.green)
                     Button("Terminar sesión", role: .destructive) { store.kill(s.tmuxName) }
-                    Button("Aplicar cambios en vivo") { store.applyLive() }
+                    Button("Aplicar cambios en vivo") { store.applyLive(s.id) }
                         .help("Agrega los paneles nuevos sin cerrar los agentes que ya corren")
                 }
                 if let notice = store.notice {
                     Text(notice).foregroundStyle(.secondary).lineLimit(1)
                 }
                 Spacer()
-                Button("Descartar cambios") { store.revert() }
+                Button("Descartar cambios") { store.revert(s.id) }
                     .disabled(store.saved[s.id] == nil || !store.isDirty(s))
-                Button("Guardar") { store.save() }.disabled(!store.isDirty(s))
+                Button("Guardar") { store.save(s.id) }.disabled(!store.isDirty(s))
                 Button {
-                    if store.isRunning(s.tmuxName) { askRunning = true } else { store.launch(recreate: false) }
+                    if store.isRunning(s.tmuxName) { askRunning = true } else { store.launch(s.id, recreate: false) }
                 } label: {
                     Label("Abrir sesión", systemImage: "play.fill").padding(.horizontal, 8)
                 }
@@ -696,9 +764,9 @@ struct ContentView: View {
             .padding(14)
         }
         .confirmationDialog("La sesión \"\(s.tmuxName)\" ya está corriendo", isPresented: $askRunning) {
-            Button("Agregar paneles nuevos y conectarme") { if store.applyLive() { store.launch(recreate: false) } }
-            Button("Conectarme sin cambios") { store.launch(recreate: false) }
-            Button("Reiniciar (cierra los agentes actuales)", role: .destructive) { store.launch(recreate: true) }
+            Button("Agregar paneles nuevos y conectarme") { if store.applyLive(s.id) { store.launch(s.id, recreate: false) } }
+            Button("Conectarme sin cambios") { store.launch(s.id, recreate: false) }
+            Button("Reiniciar (cierra los agentes actuales)", role: .destructive) { store.launch(s.id, recreate: true) }
         }
     }
 
@@ -1060,7 +1128,7 @@ struct QuickPaneEditor: View {
     }
 
     var body: some View {
-        let folders = UserDefaults.standard.stringArray(forKey: "workspaceFolders") ?? []
+        let folders = BankStore.shared.allFolders
         VStack(alignment: .leading, spacing: 12) {
             Text("Configurar panel").font(.headline)
             TextField("Nombre", text: field(\.name))

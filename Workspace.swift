@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 import SwiftTerm
 
@@ -8,7 +9,10 @@ final class WorkspaceModel: ObservableObject {
         NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.microsoft.VSCode")
     }
 
-    @Published var folders: [String] = UserDefaults.standard.stringArray(forKey: "workspaceFolders") ?? []
+    /// Banco que muestra esta ventana; sus proyectos son los de la barra lateral.
+    @Published var bankID: UUID?
+    var bank: Bank { BankStore.shared.bank(bankID) }
+    var folders: [String] { bank.folders }
     @Published var selectedFolder: String?
     @Published var selectedFile: URL?
     @Published var title = "Selecciona un archivo"
@@ -49,32 +53,49 @@ final class WorkspaceModel: ObservableObject {
     private var contentRevision = 0
     private var searchTask: Task<Void, Never>?
     private var searchWorker: Task<[URL], Never>?
+    private var bankObserver: AnyCancellable?
+
+    init() {
+        // Otra ventana puede cambiar los bancos; esta se redibuja.
+        bankObserver = BankStore.shared.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }
+    }
+
+    /// Cambia el banco de la ventana y selecciona su primer proyecto.
+    func switchBank(_ id: UUID, tmux: String?) {
+        guard id != bank.id || bankID == nil else { return }
+        let switching = bankID != nil
+        bankID = id
+        if switching {
+            selectedSession = ""
+            builderID = nil
+        }
+        if let folder = folders.first { selectFolder(folder) } else { clearFolder() }
+        refreshTrees(tmux: tmux, force: true)
+    }
 
     func addFolder(_ path: String) {
         let expanded = (path as NSString).expandingTildeInPath
-        if !folders.contains(expanded) {
-            folders.append(expanded)
-            UserDefaults.standard.set(folders, forKey: "workspaceFolders")
-        }
+        BankStore.shared.addFolder(expanded, to: bankID)
         selectFolder(expanded)
     }
 
     func removeFolder(_ folder: String) {
-        folders.removeAll { $0 == folder }
-        UserDefaults.standard.set(folders, forKey: "workspaceFolders")
-        if selectedFolder == folder {
-            contentRevision += 1
-            selectedFolder = nil
-            selectedFile = nil
-            changes = []
-            gitRoot = nil
-            content = ""
-            title = "Selecciona un archivo"
-            searchTask?.cancel()
-            searchWorker?.cancel()
-            searchResults = []
-            searching = false
-        }
+        BankStore.shared.removeFolder(folder, from: bankID)
+        if selectedFolder == folder { clearFolder() }
+    }
+
+    private func clearFolder() {
+        contentRevision += 1
+        selectedFolder = nil
+        selectedFile = nil
+        changes = []
+        gitRoot = nil
+        content = ""
+        title = "Selecciona un archivo"
+        searchTask?.cancel()
+        searchWorker?.cancel()
+        searchResults = []
+        searching = false
     }
 
     func selectFolder(_ folder: String) {
@@ -188,7 +209,24 @@ struct WorkspaceView: View {
     @State private var liveAgentTarget: LiveAgentTarget?
     @State private var queuedLiveAgent: QueuedLiveAgent?
     @State private var removalCandidate: LivePaneSelection?
+    @Environment(\.controlActiveState) private var controlActiveState
     private let timer = Timer.publish(every: 5, on: .main, in: .common).autoconnect()
+
+    /// Sesiones guardadas del banco de esta ventana.
+    private var savedDrafts: [Session] {
+        let banks = BankStore.shared.banks
+        return store.drafts.filter { store.saved[$0.id] != nil && Banks.owner(of: $0, in: banks) == model.bank.id }
+    }
+
+    /// La terminal flotante abre en la carpeta del grid de la ventana activa.
+    private func useForShell() {
+        ShellPanel.shared.folder = { [weak model, tmux = store.tmuxPath] in
+            guard let model else { return nil }
+            if let tmux, !model.selectedSession.isEmpty,
+               let path = ShellPanel.currentPath(tmux: tmux, session: model.selectedSession) { return path }
+            return model.selectedFolder
+        }
+    }
 
     var body: some View {
         HSplitView {
@@ -214,20 +252,16 @@ struct WorkspaceView: View {
             terminal.frame(minWidth: 330, idealWidth: 550)
         }
         .onAppear {
-            ShellPanel.shared.folder = { [weak model, tmux = store.tmuxPath] in
-                guard let model else { return nil }
-                if let tmux, !model.selectedSession.isEmpty,
-                   let path = ShellPanel.currentPath(tmux: tmux, session: model.selectedSession) { return path }
-                return model.selectedFolder
-            }
+            useForShell()
             model.refreshSessions(tmux: store.tmuxPath)
             model.refreshTrees(tmux: store.tmuxPath)
-            if model.folders.isEmpty, let first = store.recentFolders.first {
+            if BankStore.shared.allFolders.isEmpty, let first = store.recentFolders.first {
                 model.addFolder(first)
             } else if model.selectedFolder == nil, let first = model.folders.first {
                 model.selectFolder(first)
             }
         }
+        .onChange(of: controlActiveState) { if controlActiveState == .key { useForShell() } }
         .onReceive(timer) { _ in
             model.refreshSessions(tmux: store.tmuxPath)
             model.refreshTrees(tmux: store.tmuxPath)
@@ -283,7 +317,7 @@ struct WorkspaceView: View {
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Text("PROYECTOS").font(.caption.bold()).foregroundStyle(.secondary)
+                BankMenu(model: model, tmux: store.tmuxPath)
                 Spacer()
                 Button {
                     if let folder = chooseFolder(start: model.selectedFolder ?? "") { model.addFolder(folder) }
@@ -467,7 +501,7 @@ struct WorkspaceView: View {
                     Image(systemName: "terminal").font(.largeTitle).foregroundStyle(.secondary)
                     Text(store.tmuxPath == nil ? "Instala tmux para abrir agentes." : "Crea una sesión o abre un grid guardado.")
                         .foregroundStyle(.secondary)
-                    Button("Nueva sesión") { model.builderID = store.add(quick: true) }
+                    Button("Nueva sesión") { model.builderID = store.add(quick: true, bank: model.bank.id) }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
@@ -497,7 +531,12 @@ struct WorkspaceView: View {
             if model.sessions.isEmpty {
                 Text("Sin sesiones activas").foregroundStyle(.secondary)
             } else {
-                let groups = TmuxSessions.group(model.sessionInfos, saved: Set(store.drafts.map(\.tmuxName)))
+                let visible = Banks.visible(model.sessionInfos, drafts: store.drafts, bank: model.bank.id,
+                                            banks: BankStore.shared.banks)
+                let groups = TmuxSessions.group(visible, saved: Set(store.drafts.map(\.tmuxName)))
+                let elsewhere = model.sessionInfos.filter {
+                    $0.name == model.selectedSession && !visible.contains($0)
+                }
                 Picker("Grid", selection: $model.selectedSession) {
                     Text("Selecciona un grid").tag("")
                     if !groups.saved.isEmpty {
@@ -513,6 +552,11 @@ struct WorkspaceView: View {
                     if !groups.others.isEmpty {
                         Section("Otras sesiones de tmux") {
                             ForEach(groups.others, id: \.name) { Text($0.name).tag($0.name) }
+                        }
+                    }
+                    if !elsewhere.isEmpty {
+                        Section("De otro banco") {
+                            ForEach(elsewhere, id: \.name) { Text($0.name).tag($0.name) }
                         }
                     }
                 }
@@ -564,7 +608,7 @@ struct WorkspaceView: View {
 
     private var newSessionButton: some View {
         Button {
-            model.builderID = store.add(quick: true)
+            model.builderID = store.add(quick: true, bank: model.bank.id)
         } label: { Label("Nueva sesión", systemImage: "plus") }
         .buttonStyle(.borderedProminent)
         .disabled(starting)
@@ -600,7 +644,7 @@ struct WorkspaceView: View {
 
     private var savedSessionsMenu: some View {
         Menu {
-            ForEach(store.drafts.filter { store.saved[$0.id] != nil }) { session in
+            ForEach(savedDrafts) { session in
                 Button(session.name) { start(session) }
             }
         } label: {
