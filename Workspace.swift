@@ -247,6 +247,11 @@ struct WorkspaceView: View {
                let path = ShellPanel.currentPath(tmux: tmux, session: model.selectedSession) { return path }
             return model.selectedFolder
         }
+        // El Vibe Key maneja el grid de la ventana activa.
+        VibeKey.shared.target = { [weak model, tmux = store.tmuxPath] in
+            guard let model, let tmux, !model.selectedSession.isEmpty else { return nil }
+            return (tmux, model.selectedSession)
+        }
     }
 
     var body: some View {
@@ -617,6 +622,7 @@ struct WorkspaceView: View {
                 arrangeMenu
                 savedSessionsMenu
                 shellButton
+                VibeKeyToolbar()
             }
             .fixedSize(horizontal: true, vertical: false)
             VStack(alignment: .leading, spacing: 8) {
@@ -629,6 +635,7 @@ struct WorkspaceView: View {
                     arrangeMenu
                     savedSessionsMenu
                     shellButton
+                    VibeKeyToolbar()
                 }
             }
         }
@@ -824,7 +831,14 @@ struct WorkspaceView: View {
         DispatchQueue.global(qos: .userInitiated).async {
             let role = try? LiveSession(tmux: [tmux]).role(pane: pane)
             DispatchQueue.main.async {
-                if model.agentSelection.selected?.paneID == pane { directorPane = role == "director" ? pane : nil }
+                guard let selected = model.agentSelection.selected, selected.paneID == pane else { return }
+                directorPane = role == Pane.director ? pane : nil
+                // Directores marcados antes de que se guardara el rol: se guarda al verlos.
+                if role == Pane.director, let id = UUID(uuidString: selected.savedPaneOption),
+                   let saved = store.saved.values.first(where: { $0.tmuxName == selected.sessionName }),
+                   saved.layout.panes.first(where: { $0.id == id })?.role != Pane.director {
+                    _ = store.recordDirector(id, sessionName: selected.sessionName)
+                }
             }
         }
     }
@@ -842,6 +856,8 @@ struct WorkspaceView: View {
                 switch result {
                 case .success(let isDirector):
                     directorPane = isDirector ? selection.paneID : nil
+                    _ = store.recordDirector(isDirector ? UUID(uuidString: selection.savedPaneOption) : nil,
+                                             sessionName: selection.sessionName)
                     model.removalNotice = isDirector
                         ? "«\(selection.displayName)» ahora es el director: ya sabe que vive en tmux y cómo hablar con los demás."
                         : "«\(selection.displayName)» ya no es el director."

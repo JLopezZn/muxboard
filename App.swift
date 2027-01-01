@@ -145,6 +145,31 @@ final class Store: ObservableObject {
         }
     }
 
+    /// Guarda en la sesión guardada quién es el director (`paneID` es el `@pane_id`; nil = nadie),
+    /// para que al volver a crear el grid ese agente siga siéndolo. No cuenta como cambio sin guardar.
+    func recordDirector(_ paneID: UUID?, sessionName: String) -> LiveAgentSaveResult {
+        guard let original = saved.values.first(where: { $0.tmuxName == sessionName }),
+              let index = drafts.firstIndex(where: { $0.id == original.id }) else { return .untracked }
+        func marking(_ node: Node) -> Node {
+            node.mapPanes { pane in
+                var pane = pane
+                pane.role = pane.id == paneID ? Pane.director : nil
+                return pane
+            }
+        }
+        var updated = original
+        updated.layout = marking(original.layout)
+        drafts[index].layout = marking(drafts[index].layout)
+        saved[original.id] = updated
+        do {
+            try persist()
+            return .saved
+        } catch {
+            saved[original.id] = original
+            return .failed
+        }
+    }
+
     /// Guarda en la sesión el acomodo hecho en vivo. Solo si el grid tiene exactamente los agentes guardados.
     func recordLiveLayout(sessionName: String, _ transform: (Node) -> Node?) -> LiveAgentSaveResult {
         guard let original = saved.values.first(where: { $0.tmuxName == sessionName }),
@@ -353,6 +378,8 @@ final class Store: ObservableObject {
 // MARK: - App
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationDidFinishLaunching(_ notification: Notification) { VibeKey.shared.start() }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -402,6 +429,7 @@ enum LegacyData {
 struct MuxboardApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @ObservedObject private var store = Store.shared
+    @ObservedObject private var vibeKey = VibeKey.shared
 
     init() {
         let sessions = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -430,6 +458,7 @@ struct MuxboardApp: App {
             CommandGroup(before: .windowArrangement) {
                 Button("Terminal flotante") { ShellPanel.shared.toggle() }.keyboardShortcut("j")
                     .disabled(store.tmuxPath == nil)
+                Toggle("Usar el Vibe Key en Muxboard", isOn: $vibeKey.enabled)
                 Divider()
             }
             CommandGroup(after: .appInfo) {

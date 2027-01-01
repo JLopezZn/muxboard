@@ -217,13 +217,14 @@ struct LiveSession {
     /// guardarla. Marca con `@pane_id` los paneles que no lo tenían, así los cambios en vivo los reconocen.
     func capture(sessionName: String) throws -> Node {
         let window = try run(["display-message", "-p", "-t", "=\(sessionName):", "#{window_id}"])
-        let format = ["#{pane_id}", "#{@pane_id}", "#{@agent}", "#{pane_current_path}", "#{pane_current_command}"]
+        let format = ["#{pane_id}", "#{@pane_id}", "#{@agent}", "#{pane_current_path}", "#{pane_current_command}", "#{@role}"]
             .joined(separator: "\t")
         var panes: [String: Pane] = [:]
         for (index, line) in try run(["list-panes", "-t", window, "-F", format]).split(separator: "\n").enumerated() {
             let f = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
-            guard f.count == 5 else { continue }
+            guard f.count == 6 else { continue }
             var pane = Pane()
+            pane.role = f[5] == Pane.director ? Pane.director : nil
             if let id = UUID(uuidString: f[1]) {
                 pane.id = id
             } else {

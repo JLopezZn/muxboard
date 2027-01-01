@@ -1209,6 +1209,8 @@ struct Tests {
         testTmuxSessions()
         testBanks()
         try testMux()
+        testVibeKey()
+        try testDirectorPersistence()
         testTerminalReplies()
         testArrangements()
         try testUpdater()
@@ -1578,6 +1580,225 @@ struct Tests {
         var adopted = Session(name: "equipo", layout: captured)
         adopted.folder = root.path
         check(try live.apply(adopted) == 0, "aplicar en vivo la sesión capturada no abre paneles de más")
+    }
+
+    /// El director se guarda con la sesión, vuelve al crear el grid y se ve en el título del panel.
+    static func testDirectorPersistence() throws {
+        let old = #"{"id":"3C0A4A9E-6A53-4C2B-9E0B-5B1B7F2E8D11","name":"Viejo","command":"","folder":""}"#
+        let decoded = try JSONDecoder().decode(Pane.self, from: Data(old.utf8))
+        check(decoded.role == nil && decoded.name == "Viejo", "director: lee sesiones guardadas antes de tener rol")
+        let boss = Pane(name: "Jefe", command: "cat", role: Pane.director)
+        let helper = Pane(name: "Ayudante", command: "cat")
+        let again = try JSONDecoder().decode(Pane.self, from: JSONEncoder().encode(boss))
+        check(again.role == Pane.director, "director: el rol se guarda en la sesión")
+
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("muxboard-director-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let socket = "muxboard-test-director-\(ProcessInfo.processInfo.processIdentifier)"
+        let tmux = ["tmux", "-L", socket, "-f", "/dev/null"]
+        defer {
+            _ = shell(tmux + ["kill-server"])
+            try? FileManager.default.removeItem(at: root)
+        }
+        let session = Session(name: "director-test", layout: Node.grid([1, 1], reusing: [boss, helper]))
+        let script = root.appendingPathComponent("grid.sh")
+        let text = TmuxScript.build(session, tmux: tmux, attach: false)
+        check(text.components(separatedBy: "@role director").count == 2, "director: el script marca solo a un agente")
+        try text.write(to: script, atomically: true, encoding: .utf8)
+        check(shell(["bash", script.path]).0 == 0, "director: crea el grid aislado")
+        let rows = shell(tmux + ["list-panes", "-t", "=director-test:", "-F", "#{@agent}\t#{@role}"]).1
+        let lines = rows.split(separator: "\n").map(String.init)
+        check(lines.contains("Jefe\tdirector") && lines.contains("Ayudante\t"),
+              "director: al crear el grid el agente guardado vuelve a ser director")
+        let title = shell(tmux + ["list-panes", "-t", "=director-test:", "-F",
+                                  "#{E:pane-border-format}"]).1
+        check(title.contains("Jefe ♛") && !title.contains("Ayudante ♛"), "director: el título del panel muestra ♛ al director")
+        let captured = try LiveSession(tmux: tmux).capture(sessionName: "director-test")
+        check(captured.panes.first { $0.name == "Jefe" }?.role == Pane.director
+              && captured.panes.first { $0.name == "Ayudante" }?.role == nil, "director: al adoptar un grid lee quién es el director")
+
+        let window = shell(tmux + ["display-message", "-p", "-t", "=director-test:", "#{window_id}"]).1.trimmingCharacters(in: .newlines)
+        _ = shell(tmux + ["set-option", "-w", "-t", window, "pane-border-format", TmuxScript.previousPaneBorderFormats[1]])
+        try TmuxDropRouter(tmux: tmux).enableIdleIndicator(session: "director-test")
+        check(shell(tmux + ["show-options", "-w", "-v", "-t", window, "pane-border-format"]).1
+                .trimmingCharacters(in: .newlines) == TmuxScript.paneBorderFormat,
+              "director: los grids abiertos con la versión anterior muestran la corona al reconectar")
+    }
+
+    static func testVibeKey() {
+        let keys: [(UInt32, VibeKeyControl)] = [(0x2C, .voice), (0x28, .confirm), (0x29, .cancel),
+                                                (0x04, .knobLeft), (0x05, .knobRight), (0x2A, .knobPress)]
+        check(keys.allSatisfy { VibeKeyMap.control(usage: $0.0) == $0.1 }, "Vibe Key: reconoce sus 6 teclas de fábrica")
+        check(VibeKeyMap.control(usage: 0x06) == nil && VibeKeyMap.control(usage: 0xE0) == nil, "Vibe Key: ignora otras teclas")
+        check(VibeKeyMap.defaults.count == VibeKeyControl.allCases.count, "Vibe Key: cada control tiene una acción de inicio")
+        check(VibeKeyMap.repeats(.keys(VibeKeyStroke(tmux: "Space", label: "Espacio"))) && !VibeKeyMap.repeats(.nextAgent)
+              && !VibeKeyMap.repeats(.zoom), "Vibe Key: solo las teclas se repiten al mantener el botón")
+
+        // Teclas grabadas desde el teclado de la Mac.
+        func stroke(_ code: UInt16, _ chars: String?, ctrl: Bool = false, opt: Bool = false, shift: Bool = false, cmd: Bool = false) -> VibeKeyStroke? {
+            VibeKeyMap.stroke(keyCode: code, characters: chars, control: ctrl, option: opt, shift: shift, command: cmd)
+        }
+        check(stroke(8, "c", ctrl: true) == VibeKeyStroke(tmux: "C-c", label: "⌃C"), "Vibe Key: graba ⌃C")
+        check(stroke(49, " ") == VibeKeyStroke(tmux: "Space", label: "Espacio"), "Vibe Key: graba Espacio")
+        check(stroke(48, "\t", shift: true) == VibeKeyStroke(tmux: "BTab", label: "⇧Tab"), "Vibe Key: graba ⇧Tab")
+        check(stroke(126, nil, opt: true)?.tmux == "M-Up", "Vibe Key: graba ⌥↑")
+        check(stroke(0, "A", shift: true) == VibeKeyStroke(tmux: "A", label: "A"), "Vibe Key: graba una letra mayúscula")
+        check(stroke(41, ";")?.tmux == "\\;", "Vibe Key: escapa el «;» para tmux")
+        check(stroke(8, "c", cmd: true) == nil, "Vibe Key: rechaza ⌘ porque no llega a la terminal")
+
+        // La configuración se guarda y se completa con las acciones de inicio.
+        let suite = "muxboard-test-vibe-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var custom = VibeKeyMap.defaults
+        custom[.knobPress] = .nothing
+        custom[.cancel] = .keys(VibeKeyStroke(tmux: "C-c", label: "⌃C"))
+        VibeKeyMap.save(custom, defaults)
+        check(VibeKeyMap.load(defaults) == custom, "Vibe Key: guarda y lee la configuración")
+        defaults.set(try! JSONEncoder().encode(["knobLeft": VibeKeyAction.zoom]), forKey: VibeKey.bindingsKey)
+        let partial = VibeKeyMap.load(defaults)
+        check(partial[.knobLeft] == .zoom && partial[.voice] == VibeKeyMap.defaults[.voice],
+              "Vibe Key: los controles sin configurar usan su acción de inicio")
+
+        let socket = "muxboard-test-vibe-\(ProcessInfo.processInfo.processIdentifier)"
+        let tmux = ["tmux", "-L", socket, "-f", "/dev/null"]
+        defer { _ = shell(tmux + ["kill-server"]) }
+        let first = shell(tmux + ["new-session", "-d", "-s", "vibe", "-x", "120", "-y", "40", "-P", "-F", "#{pane_id}", "cat"]).1
+            .trimmingCharacters(in: .newlines)
+        let second = shell(tmux + ["split-window", "-t", first, "-P", "-F", "#{pane_id}", "cat"]).1.trimmingCharacters(in: .newlines)
+        func apply(_ action: VibeKeyAction) {
+            for args in VibeKeyMap.commands(action, session: "vibe") { _ = shell(tmux + args) }
+        }
+        func active() -> String { shell(tmux + ["display-message", "-p", "-t", "vibe", "#{pane_id}"]).1.trimmingCharacters(in: .newlines) }
+        func zoomed() -> Bool { shell(tmux + ["display-message", "-p", "-t", "vibe", "#{window_zoomed_flag}"]).1.hasPrefix("1") }
+        check(VibeKeyMap.commands(.nothing, session: "vibe").isEmpty, "Vibe Key: «Nada» no manda nada a tmux")
+        check(active() == second, "Vibe Key: el grid de prueba empieza en el segundo panel")
+        apply(.nextAgent)
+        check(active() == first, "Vibe Key: «Siguiente agente» pasa al siguiente")
+        apply(.previousAgent)
+        check(active() == second, "Vibe Key: «Agente anterior» regresa")
+        apply(.zoom)
+        check(zoomed(), "Vibe Key: «Agrandar» agranda al agente")
+        apply(.zoom)
+        check(!zoomed(), "Vibe Key: otra vez lo regresa al grid")
+        let space = VibeKeyAction.keys(VibeKeyStroke(tmux: "Space", label: "Espacio"))
+        apply(space); apply(space)
+        _ = shell(tmux + ["send-keys", "-t", second, "-l", "x"])
+        apply(.keys(VibeKeyStroke(tmux: "Enter", label: "Enter")))
+        usleep(300_000)
+        let screen = shell(tmux + ["capture-pane", "-p", "-t", second]).1
+        check(screen.contains("  x"), "Vibe Key: las teclas llegan al agente seleccionado")
+        check(!shell(tmux + ["capture-pane", "-p", "-t", first]).1.contains("x"), "Vibe Key: no escribe en los otros agentes")
+        apply(.keys(stroke(8, "c", ctrl: true)!))
+        usleep(300_000)
+        let panes = shell(tmux + ["list-panes", "-t", "vibe", "-F", "#{pane_id}"]).1
+        check(!panes.contains(second) && panes.contains(first), "Vibe Key: una tecla grabada (⌃C) interrumpe al agente seleccionado")
+
+        // Scroll con la perilla: sin mouse en el programa, tmux recorre el historial del panel.
+        _ = shell(tmux + ["respawn-pane", "-k", "-t", first, "seq 1 300; cat"])
+        usleep(400_000)
+        func state() -> VibeKeyPaneState {
+            VibeKeyPaneState(output: shell(tmux + ["display-message", "-p", "-t", "vibe:.", VibeKeyPaneState.format]).1)
+        }
+        func scroll(_ up: Bool) { for args in VibeKeyMap.scroll(up: up, session: "vibe", state: state()) { _ = shell(tmux + args) } }
+        func position() -> Int { Int(shell(tmux + ["display-message", "-p", "-t", "vibe:.", "#{scroll_position}"]).1
+            .trimmingCharacters(in: .whitespacesAndNewlines)) ?? -1 }
+        check(!state().inCopyMode, "Vibe Key: el panel empieza sin modo historial")
+        scroll(false)
+        check(!state().inCopyMode, "Vibe Key: scroll abajo al final no hace nada")
+        scroll(true); scroll(true)
+        check(state().inCopyMode && position() == 6, "Vibe Key: scroll arriba recorre el historial 3 renglones por vuelta")
+        scroll(false)
+        check(position() == 3, "Vibe Key: scroll abajo regresa")
+        scroll(false)
+        usleep(200_000)
+        check(!state().inCopyMode, "Vibe Key: al llegar al final sale solo del historial")
+        check(VibeKeyMap.commands(.scrollUp, session: "vibe").isEmpty && VibeKeyMap.commands(.showMuxboard, session: "vibe").isEmpty,
+              "Vibe Key: el scroll y traer Muxboard no usan los comandos fijos")
+        let wheelSGR = VibeKeyMap.scroll(up: true, session: "s", state: VibeKeyPaneState(mouse: true, sgr: true))
+        check(wheelSGR == [["send-keys", "-t", "s:.", "-l", "\u{1b}[<64;1;1M"]], "Vibe Key: si el programa usa el mouse le manda la rueda (SGR)")
+        let wheelOld = VibeKeyMap.scroll(up: false, session: "s", state: VibeKeyPaneState(mouse: true))
+        check(wheelOld == [["send-keys", "-t", "s:.", "-l", "\u{1b}[Ma!!"]], "Vibe Key: rueda en el formato de mouse antiguo")
+        check(VibeKeyMap.scroll(up: true, steps: 4, session: "s", state: VibeKeyPaneState()).first?.contains("12") == true
+              && VibeKeyMap.scroll(up: true, steps: 4, session: "s", state: VibeKeyPaneState()).count == 1,
+              "Vibe Key: varias vueltas juntas van en un solo comando de tmux")
+        check(VibeKeyMap.scroll(up: true, steps: 3, session: "s", state: VibeKeyPaneState(mouse: true, sgr: true)).first?.last
+              == String(repeating: "\u{1b}[<64;1;1M", count: 3), "Vibe Key: varias vueltas de rueda van juntas")
+        check(VibeKeyMap.scroll(up: false, steps: 0, session: "s", state: VibeKeyPaneState(inCopyMode: true)).isEmpty,
+              "Vibe Key: sin vueltas pendientes no manda nada")
+        _ = shell(tmux + ["copy-mode", "-t", "vibe:."])
+        for args in VibeKeyMap.scroll(up: true, steps: 5, session: "vibe", state: state()) { _ = shell(tmux + args) }
+        check(position() == 15, "Vibe Key: 5 vueltas juntas recorren 15 renglones")
+        for args in VibeKeyMap.scrollToBottom(session: "vibe", state: state()) { _ = shell(tmux + args) }
+        check(!state().inCopyMode, "Vibe Key: «Ir al final» sale del historial y regresa abajo")
+        check(VibeKeyMap.scrollToBottom(session: "vibe", state: state()).isEmpty, "Vibe Key: «Ir al final» ya abajo no hace nada")
+        check(VibeKeyMap.scrollToBottom(session: "s", state: VibeKeyPaneState(mouse: true, sgr: true)).first?.last
+              == String(repeating: "\u{1b}[<65;1;1M", count: 200), "Vibe Key: «Ir al final» baja la rueda en programas con mouse")
+        check(VibeKeyMap.commands(.scrollBottom, session: "s").isEmpty, "Vibe Key: «Ir al final» depende del panel")
+        check(VibeKeyPaneState(output: "1 0 1\n") == VibeKeyPaneState(inCopyMode: true, mouse: false, sgr: true),
+              "Vibe Key: lee el estado del panel")
+
+        // Combinaciones de dos botones.
+        var chords = VibeKeyChords()
+        check(chords.press(.confirm) == [.fire(.confirm, held: true)] && chords.release(.confirm) == [.stop(.confirm)],
+              "Vibe Key: sin combinaciones un botón responde al instante")
+        chords.active = [.confirmCancel]
+        check(chords.press(.voice) == [.fire(.voice, held: true)], "Vibe Key: un botón sin combinación no espera")
+        _ = chords.release(.voice)
+        check(chords.press(.confirm) == [.wait(.confirm)], "Vibe Key: un botón con combinación espera a su pareja")
+        check(chords.press(.cancel) == [.combo(.confirmCancel)], "Vibe Key: los dos juntos hacen la combinación")
+        check(chords.release(.confirm).isEmpty && chords.release(.cancel).isEmpty, "Vibe Key: al soltar la combinación no hace nada más")
+        check(chords.press(.cancel) == [.wait(.cancel)] && chords.release(.cancel) == [.fire(.cancel, held: false)],
+              "Vibe Key: un toque rápido hace la acción del botón al soltarlo")
+        check(chords.press(.cancel) == [.wait(.cancel)] && chords.timeout(.cancel) == [.fire(.cancel, held: true)]
+              && chords.release(.cancel) == [.stop(.cancel)], "Vibe Key: si nadie llega, hace la acción del botón y puede repetir")
+        check(chords.press(.confirm) == [.wait(.confirm)] && chords.press(.knobRight) == [.fire(.confirm, held: true), .fire(.knobRight, held: true)],
+              "Vibe Key: otro control mientras espera hace que el botón vaya solo")
+        check(chords.timeout(.confirm).isEmpty, "Vibe Key: el aviso viejo de espera ya no hace nada")
+        _ = chords.release(.confirm); _ = chords.release(.knobRight)
+        chords.active = [.voiceConfirm, .confirmCancel]
+        check(chords.press(.voice) == [.wait(.voice)] && chords.press(.cancel) == [.fire(.voice, held: true), .wait(.cancel)],
+              "Vibe Key: una pareja sin combinación no se junta")
+        check(VibeKeyCombo.of(.cancel, .confirm) == .confirmCancel && VibeKeyCombo.of(.voice, .knobLeft) == nil, "Vibe Key: reconoce las parejas")
+        check(VibeKeyMap.comboDefaults[.confirmCancel] == .showMuxboard, "Vibe Key: palomita + tache trae Muxboard al frente de inicio")
+        VibeKeyMap.saveCombos([.voiceCancel: .zoom], defaults)
+        let loaded = VibeKeyMap.loadCombos(defaults)
+        check(loaded[.voiceCancel] == .zoom && loaded[.confirmCancel] == .showMuxboard, "Vibe Key: guarda las combinaciones")
+        check(VibeKeyAction.Kind.allCases.allSatisfy { VibeKeyAction(kind: $0).kind == $0 }, "Vibe Key: cada opción del menú crea su acción")
+
+        // Botón sostenido + perilla.
+        var hold = VibeKeyChords()
+        hold.holders = [.confirm]
+        check(hold.press(.confirm).isEmpty, "Vibe Key: un botón con algo al sostenerlo no hace nada al presionarlo")
+        check(hold.press(.knobRight) == [.turn(.confirm, forward: true)] && hold.release(.knobRight) == [.stop(.knobRight)]
+              && hold.press(.knobLeft) == [.turn(.confirm, forward: false)], "Vibe Key: sostenido, la perilla cambia de ventana hacia los dos lados")
+        _ = hold.release(.knobLeft)
+        check(hold.press(.knobPress).isEmpty, "Vibe Key: sostenido, presionar la perilla no hace nada")
+        _ = hold.release(.knobPress)
+        check(hold.release(.confirm) == [.endHold(.confirm)], "Vibe Key: al soltar después de girar termina el cambio de ventana, sin Enter")
+        check(hold.press(.confirm).isEmpty && hold.release(.confirm) == [.fire(.confirm, held: false)],
+              "Vibe Key: un toque sin girar hace la acción del botón al soltarlo")
+        check(hold.press(.knobRight) == [.fire(.knobRight, held: true)], "Vibe Key: sin botón sostenido la perilla hace lo suyo")
+        _ = hold.release(.knobRight)
+        hold.active = [.confirmCancel]
+        check(hold.press(.confirm) == [.wait(.confirm)] && hold.timeout(.confirm).isEmpty,
+              "Vibe Key: sostenido con combinación, el tiempo de espera no hace su acción")
+        check(hold.press(.knobRight) == [.turn(.confirm, forward: true)], "Vibe Key: y la perilla sigue cambiando de ventana")
+        _ = hold.release(.knobRight)
+        check(hold.release(.confirm) == [.endHold(.confirm)], "Vibe Key: soltar termina el cambio")
+        check(hold.press(.confirm) == [.wait(.confirm)] && hold.press(.cancel) == [.combo(.confirmCancel)]
+              && hold.release(.confirm).isEmpty && hold.release(.cancel).isEmpty, "Vibe Key: la combinación le gana a sostener")
+        check(hold.press(.voice) == [.fire(.voice, held: true)], "Vibe Key: los botones sin nada al sostenerlos no cambian")
+        _ = hold.release(.voice)
+        check(VibeKeyMap.holdDefaults[.confirm] == .windows && VibeKeyMap.holdDefaults[.voice] == .nothing,
+              "Vibe Key: de inicio, sostener la palomita y girar cambia de ventana")
+        check(VibeKeyMap.defaults[.knobLeft] == .scrollUp && VibeKeyMap.defaults[.knobRight] == .scrollDown
+              && VibeKeyMap.defaults[.knobPress] == .nextAgent && VibeKeyMap.comboDefaults[.voiceConfirm] == .scrollBottom,
+              "Vibe Key: de inicio la perilla hace scroll, presionarla cambia de agente y 1 + 2 va al final")
+        VibeKeyMap.saveHolds([.cancel: .windows, .knobLeft: .apps], defaults)
+        let holds = VibeKeyMap.loadHolds(defaults)
+        check(holds[.cancel] == .windows && holds[.confirm] == .windows && holds[.knobLeft] == nil,
+              "Vibe Key: guarda lo de sostener solo para los 3 botones")
     }
 
     static func testBanks() {

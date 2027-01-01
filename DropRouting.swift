@@ -148,7 +148,7 @@ struct TmuxDropRouter {
         guard fields.count == 4, fields[0].hasPrefix("$"), fields[1].hasPrefix("@"),
               fields[2] == "0", Int64(fields[3]) != nil else { return }
         let format = try run(["show-options", "-w", "-v", "-t", fields[1], "pane-border-format"])
-        guard format == TmuxScript.legacyPaneBorderFormat || format == TmuxScript.paneBorderFormat else { return }
+        guard TmuxScript.previousPaneBorderFormats.contains(format) || format == TmuxScript.paneBorderFormat else { return }
         if format != TmuxScript.paneBorderFormat {
             try run(["set-option", "-w", "-t", fields[1], "pane-border-format", TmuxScript.paneBorderFormat])
         }

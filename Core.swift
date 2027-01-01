@@ -6,6 +6,10 @@ struct Pane: Codable, Equatable, Identifiable {
     var command = "copilot --allow-all"
     /// Vacío = usa la carpeta de la sesión.
     var folder = ""
+    /// Rol que Muxboard le dio al agente (por ahora solo «director»); nil si no tiene.
+    var role: String? = nil
+
+    static let director = "director"
 }
 
 struct Split: Codable, Equatable {
@@ -411,7 +415,13 @@ enum TmuxScript {
     static let legacyPaneBorderFormat = "#[fg=colour16,bg=colour226,bold] #{@agent} #[default]"
     /// Fondo que versiones anteriores ponían a la ventana; se quita al reconectar.
     static let legacyWindowStyle = "bg=colour234,fg=colour252"
-    static let paneBorderFormat = "#[fg=colour16,bg=colour226,bold] #{@agent}#{?#{pane_last_output_time},#{?#{e|>=:#{t/d:pane_last_output_time},30}, ◦,},} #[default]"
+    /// Formatos de versiones anteriores que se cambian por el actual al reconectar.
+    static let previousPaneBorderFormats = [
+        legacyPaneBorderFormat,
+        "#[fg=colour16,bg=colour226,bold] #{@agent}#{?#{pane_last_output_time},#{?#{e|>=:#{t/d:pane_last_output_time},30}, ◦,},} #[default]",
+    ]
+    /// Nombre del agente, ♛ si es el director y ◦ si lleva 30 segundos sin escribir.
+    static let paneBorderFormat = "#[fg=colour16,bg=colour226,bold] #{@agent}#{?#{==:#{@role},director}, ♛,}#{?#{pane_last_output_time},#{?#{e|>=:#{t/d:pane_last_output_time},30}, ◦,},} #[default]"
 
     static func quote(_ s: String) -> String {
         "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
@@ -577,6 +587,7 @@ enum TmuxScript {
             let v = "\"$\(variables[pane.id]!)\""
             out.append("tm set-option -p -t \(v) @agent \(arg(pane.name))")
             out.append("tm set-option -p -t \(v) @pane_id \(pane.id.uuidString)")
+            if pane.role == Pane.director { out.append("tm set-option -p -t \(v) @role director") }
             let command = pane.command.trimmingCharacters(in: .whitespacesAndNewlines)
             if !command.isEmpty {
                 out.append("tm send-keys -t \(v) -l -- \(arg(command))")
